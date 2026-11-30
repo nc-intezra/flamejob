@@ -11,6 +11,9 @@ pub struct Config {
     pub telemetry: TelemetryCfg,
     #[serde(default)]
     pub web: WebCfg,
+    /// Cloud GPU burst autoscaler. Off by default.
+    #[serde(default)]
+    pub cloud: CloudCfg,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +155,89 @@ fn default_https_bind() -> String {
     "0.0.0.0:443".into()
 }
 
+/// Cloud GPU burst autoscaler config. Each `[[cloud.pools]]` ties a flamejob
+/// agent pool to a cloud provider: the loop launches/terminates provider
+/// instances (which boot the agent image and dial back in) to track the pool's
+/// queue demand, within `[min, max]`. See `crate::cloud`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudCfg {
+    /// Master switch; when false (default) the autoscaler never runs.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Seconds between autoscaler ticks (floored at 5). Default 15.
+    #[serde(default = "default_cloud_poll_secs")]
+    pub poll_secs: u64,
+    #[serde(default)]
+    pub pools: Vec<CloudPoolCfg>,
+}
+
+impl Default for CloudCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_secs: default_cloud_poll_secs(),
+            pools: Vec::new(),
+        }
+    }
+}
+
+/// One cloud-backed pool. One provider account (API key) per pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudPoolCfg {
+    /// Identifier for logs/audit (e.g. `"runpod-4090"`).
+    pub name: String,
+    /// Provider id. Supported: `"runpod"`.
+    pub provider: String,
+    /// The flamejob agent pool (by name) whose demand drives this, and which
+    /// the launched agents join. Must already exist.
+    pub agent_pool: String,
+    /// Provider GPU type id (e.g. a RunPod `gpuTypeId`).
+    pub gpu: String,
+    /// Container image/template carrying driver + hashcat + fj-agent.
+    pub image: String,
+    /// GPUs per launched instance (one agent per GPU). Default 1.
+    #[serde(default = "default_gpus_per_instance")]
+    pub gpus_per_instance: u32,
+    /// Warm floor: never scale below this many instances.
+    pub min: i64,
+    /// Cost ceiling: never scale above this many instances.
+    pub max: i64,
+    /// Request the provider's cheaper interruptible/spot tier (reclaim survived
+    /// by keyspace handoff). Default false.
+    #[serde(default)]
+    pub interruptible: bool,
+    /// Minimum seconds between scaling actions for this pool. Default 60.
+    #[serde(default = "default_cloud_cooldown_secs")]
+    pub cooldown_secs: u64,
+    /// Minimum seconds an instance must live before it may be terminated (so a
+    /// spin-up isn't paid only to be killed). Default 300.
+    #[serde(default = "default_cloud_min_lifetime_secs")]
+    pub min_lifetime_secs: u64,
+    /// Env var name holding the provider API key (read at startup).
+    pub api_key_env: String,
+    /// WSS endpoint launched agents dial (passed as `FJ_SERVER`). Optional if
+    /// the image bakes it in.
+    #[serde(default)]
+    pub server_endpoint: String,
+    /// Env var name holding the agent enrollment token (passed as
+    /// `FJ_ENROLL_TOKEN`). Optional if the image bakes in a credential.
+    #[serde(default)]
+    pub enroll_token_env: String,
+}
+
+fn default_cloud_poll_secs() -> u64 {
+    15
+}
+fn default_gpus_per_instance() -> u32 {
+    1
+}
+fn default_cloud_cooldown_secs() -> u64 {
+    60
+}
+fn default_cloud_min_lifetime_secs() -> u64 {
+    300
+}
+
 impl Default for WebCfg {
     fn default() -> Self {
         Self {
@@ -207,6 +293,7 @@ impl Default for Config {
                 history_limit: 500,
             },
             web: WebCfg::default(),
+            cloud: CloudCfg::default(),
         }
     }
 }
