@@ -223,6 +223,11 @@ pub struct CloudPoolCfg {
     /// `FJ_ENROLL_TOKEN`). Optional if the image bakes in a credential.
     #[serde(default)]
     pub enroll_token_env: String,
+    /// Provider-specific placement options, kept provider-agnostic here. RunPod
+    /// ignores these; Nebius reads `project_id`, `subnet_id`, `platform`, and an
+    /// optional `base`. See each driver for the keys it consumes.
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, String>,
 }
 
 fn default_cloud_poll_secs() -> u64 {

@@ -10,8 +10,8 @@
 //!   release idle slack, clamp to `[min, max]`).
 //! - [`driver`] — the provider-agnostic `CloudDriver` boundary (launch / list /
 //!   terminate); all network I/O lives behind it.
-//! - [`runpod`] — the first concrete driver (RunPod tops the on-demand $/hash
-//!   ranking).
+//! - [`runpod`] — a concrete driver (RunPod tops the on-demand $/hash ranking).
+//! - [`nebius`] — a concrete driver (Nebius tops the *spot* $/hash ranking).
 //! - [`scaler`] — the background loop that snapshots per-pool demand, calls the
 //!   planner, and acts through the driver, with cooldown / minimum-lifetime
 //!   guards and audited scale actions.
@@ -21,6 +21,7 @@
 //! and `claude/flamejob-cloud-gpu-integration-research.md`.
 
 pub mod driver;
+pub mod nebius;
 pub mod plan;
 pub mod runpod;
 mod scaler;

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::driver::{CloudDriver, CloudInstanceSpec};
+use super::nebius::NebiusDriver;
 use super::plan::{plan_scaling, PoolDemand};
 use super::runpod::RunPodDriver;
 use crate::config::CloudPoolCfg;
@@ -94,7 +95,10 @@ fn build_driver(cfg: &CloudPoolCfg) -> anyhow::Result<Arc<dyn CloudDriver>> {
     })?;
     match cfg.provider.as_str() {
         "runpod" => Ok(Arc::new(RunPodDriver::new(api_key))),
-        other => anyhow::bail!("unsupported cloud provider '{other}' (supported: runpod)"),
+        "nebius" => Ok(Arc::new(NebiusDriver::new(api_key, &cfg.options)?)),
+        other => {
+            anyhow::bail!("unsupported cloud provider '{other}' (supported: runpod, nebius)")
+        }
     }
 }
 
