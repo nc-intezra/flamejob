@@ -719,6 +719,16 @@
       <div class="body" id="ingestBody"></div>
     </section>
 
+    <section class="panel" id="cloudPanel" style="grid-column:1 / -1;display:none">
+      <div class="head"><span class="t">Cloud burst autoscaler</span><span class="dim" id="cloudNote"></span></div>
+      <div class="body">
+        <table id="cloudTable">
+          <thead><tr><th>Pool</th><th>Provider</th><th>Agent pool</th><th>Owned (min–max)</th><th>Running</th><th>Demand</th><th>Last action</th></tr></thead>
+          <tbody id="cloudBody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel" id="agentsPanel" style="grid-column:1 / -1;display:none">
       <div class="head"><span class="t">Agents</span><span class="dim" id="agNote"></span></div>
       <div class="body">
@@ -756,8 +766,8 @@ document.getElementById("verTag").textContent = CFG.version ? ("v"+CFG.version) 
 
 // ---- role -> capability map (mirrors flamejob-core::model) ----
 const ROLE_CAPS = {
-  superadmin:["manage_users","submit_jobs","ingest","view_plaintext","view_stats","view_jobs","manage_directory","view_directory_config","manage_agents","manage_settings","manage_scheduling"],
-  admin:["manage_users","manage_agents","view_jobs","manage_settings","ingest","view_directory_config","manage_scheduling"],
+  superadmin:["manage_users","submit_jobs","ingest","view_plaintext","view_stats","view_jobs","manage_directory","view_directory_config","manage_agents","manage_settings","manage_scheduling","manage_cloud"],
+  admin:["manage_users","manage_agents","view_jobs","manage_settings","ingest","view_directory_config","manage_scheduling","manage_cloud"],
   operator:["submit_jobs","ingest","view_plaintext","view_stats","view_jobs"],
   viewer:["view_stats","view_jobs"],
 };
@@ -1113,6 +1123,10 @@ function gatePanels(){
   const canIngest = can("ingest");
   document.getElementById("ingestPanel").style.display = canIngest ? "flex":"none";
   if(canIngest) renderIngest();
+  // Cloud burst autoscaler status — superadmin + admin (ManageCloud), read-only.
+  const canCloud = can("manage_cloud");
+  document.getElementById("cloudPanel").style.display = canCloud ? "flex":"none";
+  if(canCloud) refreshCloud();
   // The mid region holds Submit (left) + Devices (right); collapse to one column
   // when only one of them is visible, and hide the whole region when neither is.
   const midPanels = (canSubmit?1:0) + (showStats?1:0);
@@ -1154,6 +1168,7 @@ async function tick(){
     if(can("view_stats")){ const _devs=await api("/devices"); pushDevHist(_devs); renderDevices(_devs); }
     if(can("view_stats")){ LAST_AGENTS=await api("/agents"); renderAgents(LAST_AGENTS); }
     if(can("ingest")) refreshStorage(); // throttled internally (~8s)
+    if(can("manage_cloud")) refreshCloud();
     if(can("view_jobs") && S.selected && S.selJob){
       // Archived (history) selections only have cracked plaintext — no live tasks.
       if(S.selIsHist || S.detailView==="cracked") loadCracked(S.selJob.hashlist_id);
@@ -1655,6 +1670,47 @@ function renderIngest(){
 // throttled on the tick and forced after an upload. Distinct from the per-upload
 // (per-request) gauge above.
 let STORAGE_AT = 0;
+// ---- Cloud burst autoscaler status panel ----
+function cloudAgo(epoch){
+  if(!epoch) return "";
+  const s = Math.max(0, Math.floor(Date.now()/1000 - epoch));
+  if(s < 60) return s+"s ago";
+  if(s < 3600) return Math.floor(s/60)+"m ago";
+  if(s < 86400) return Math.floor(s/3600)+"h ago";
+  return Math.floor(s/86400)+"d ago";
+}
+async function refreshCloud(){
+  let st;
+  try{ st = await api("/cloud/status"); }catch{ return; }
+  const note = document.getElementById("cloudNote");
+  const body = document.getElementById("cloudBody");
+  if(!st || !st.enabled){
+    note.textContent = "disabled";
+    body.innerHTML = `<tr><td colspan="7" class="dim">Cloud bursting is off — enable it in <code>[cloud]</code> config with one or more pools.</td></tr>`;
+    return;
+  }
+  const pools = st.pools || [];
+  note.textContent = `${pools.length} pool${pools.length===1?"":"s"} · tick ${st.poll_secs}s`;
+  if(!pools.length){
+    body.innerHTML = `<tr><td colspan="7" class="dim">Enabled — no pools reporting yet.</td></tr>`;
+    return;
+  }
+  body.innerHTML = pools.map(p=>{
+    const prov = `<span style="border:1px solid var(--border);border-radius:6px;padding:1px 6px;color:var(--accent)">${esc(p.provider)}</span>`;
+    const owned = `<b>${p.owned}</b> <span class="dim">(${p.min}–${p.max})</span>`;
+    const running = p.running>0 ? `<span style="color:var(--good)">${p.running}</span>` : `<span class="dim">0</span>`;
+    const demand = p.pending>0
+      ? `<span style="color:var(--warn)">+${p.pending} needed</span> <span class="dim">· ${p.free} free</span>`
+      : `<span style="color:var(--good)">met</span> <span class="dim">· ${p.free} free</span>`;
+    let last = `<span class="dim">—</span>`;
+    if(p.last_action){
+      const dir = p.last_action==="scale_up" ? "▲" : "▼";
+      const col = p.last_action==="scale_up" ? "var(--good)" : "var(--busy)";
+      last = `<span style="color:${col}">${dir} ${esc(p.last_action.replace("_"," "))}${p.last_action_count?(" ×"+p.last_action_count):""}</span> <span class="dim">${cloudAgo(p.last_action_at)}</span>`;
+    }
+    return `<tr><td><b>${esc(p.name)}</b></td><td>${prov}</td><td>${esc(p.agent_pool)}</td><td>${owned}</td><td>${running}</td><td>${demand}</td><td>${last}</td></tr>`;
+  }).join("");
+}
 async function refreshStorage(force){
   const g=document.getElementById("totalGauge");
   if(!g) return;

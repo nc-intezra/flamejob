@@ -146,6 +146,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_FILE_UPLOAD_BYTES)),
         )
         .route("/files/usage", get(storage_usage))
+        .route("/cloud/status", get(cloud_status))
         .route("/files/:id", delete(delete_file))
         .route("/events", get(events))
         .route("/admin/users", post(create_user))
@@ -1175,6 +1176,23 @@ fn volume_usage_for(path: &std::path::Path) -> Option<(u64, u64)> {
         }
     }
     best.map(|(_, total, avail)| (total, avail))
+}
+
+#[utoipa::path(
+    get, path = "/cloud/status", tag = "cloud", security(("bearer" = [])),
+    responses((status = 200, body = CloudStatusView, description = "Cloud burst autoscaler status: per-pool owned instances, demand, and last scale action"))
+)]
+pub async fn cloud_status(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<CloudStatusView>, AppError> {
+    auth.require(Capability::ManageCloud)?;
+    let pools = state.cloud_status.read().await.clone();
+    Ok(Json(CloudStatusView {
+        enabled: state.cfg.cloud.enabled,
+        poll_secs: state.cfg.cloud.poll_secs,
+        pools,
+    }))
 }
 
 #[utoipa::path(

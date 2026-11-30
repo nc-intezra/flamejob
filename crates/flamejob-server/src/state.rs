@@ -10,7 +10,7 @@ use crate::agent::AgentHub;
 use crate::config::Config;
 use crate::crypto::Cipher;
 use crate::pki::Pki;
-use flamejob_api::{DeviceView, Event};
+use flamejob_api::{CloudPoolStatusView, DeviceView, Event};
 use tokio::sync::{broadcast, watch, RwLock};
 
 #[derive(Clone)]
@@ -32,6 +32,9 @@ pub struct Inner {
     pub tls_reload: watch::Sender<u64>,
     /// True while the :443 HTTPS listener is actually serving (for status display).
     pub tls_listening: Arc<AtomicBool>,
+    /// Latest per-pool snapshot written by the cloud burst autoscaler each tick,
+    /// read by `GET /cloud/status`. Empty when the autoscaler is disabled.
+    pub cloud_status: RwLock<Vec<CloudPoolStatusView>>,
 }
 
 impl AppState {
@@ -56,6 +59,7 @@ impl AppState {
             events,
             tls_reload,
             tls_listening: Arc::new(AtomicBool::new(false)),
+            cloud_status: RwLock::new(Vec::new()),
         })))
     }
 }

@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use flamejob_api::CloudPoolStatusView;
 use uuid::Uuid;
 
 use super::driver::{CloudDriver, CloudInstanceSpec};
@@ -37,13 +39,15 @@ use crate::state::AppState;
 const MAX_STEP_PER_TICK: i64 = 10;
 
 /// Per-pool live runtime: its driver, config, and the instances it owns
-/// (id → first-seen time, for the minimum-lifetime guard), plus the last time
-/// it took a scaling action (for cooldown).
+/// (id → first-seen time, for the minimum-lifetime guard), the last time it took
+/// a scaling action (for cooldown), and the last action it took (for the
+/// dashboard status snapshot): (kind, count, unix-epoch-seconds).
 struct PoolRuntime {
     cfg: CloudPoolCfg,
     driver: Arc<dyn CloudDriver>,
     owned: HashMap<String, Instant>,
     last_action: Option<Instant>,
+    last_event: Option<(String, i64, i64)>,
 }
 
 pub fn spawn(state: AppState) {
@@ -61,6 +65,7 @@ pub fn spawn(state: AppState) {
                     driver,
                     owned: HashMap::new(),
                     last_action: None,
+                    last_event: None,
                 });
             }
             Err(e) => {
@@ -118,11 +123,22 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
         rt.owned.entry(id.clone()).or_insert(now);
     }
 
+    // Instances the provider reports as actually running (vs provisioning),
+    // among those we own — for the status snapshot.
+    let running = live
+        .iter()
+        .filter(|i| {
+            i.state == super::driver::InstanceState::Running && rt.owned.contains_key(&i.id)
+        })
+        .count() as i64;
+
     // 2) Resolve the flamejob agent pool this cloud pool feeds. If it doesn't
     //    exist yet, there's nothing to scale against — an operator must create
-    //    the pool (and grant it) first.
+    //    the pool (and grant it) first. Still publish a snapshot so the
+    //    dashboard shows the pool (owned instances, no demand yet).
     let Some(pool_id) = agent_pool_id(state, &rt.cfg.agent_pool).await else {
         tracing::debug!(pool = %rt.cfg.name, agent_pool = %rt.cfg.agent_pool, "agent pool not found yet; skipping");
+        write_status(state, rt, running, 0, 0).await;
         return Ok(());
     };
 
@@ -138,15 +154,15 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
         max: rt.cfg.max.max(0),
     };
     let plan = plan_scaling(&demand);
-    if plan.is_noop() {
-        return Ok(());
-    }
 
-    // 4) Cooldown guard.
-    if let Some(last) = rt.last_action {
-        if now.duration_since(last) < Duration::from_secs(rt.cfg.cooldown_secs) {
-            return Ok(());
-        }
+    // 4) Cooldown guard. A no-op or a cooled-down tick still publishes the
+    //    current snapshot before returning.
+    let cooling = rt
+        .last_action
+        .is_some_and(|last| now.duration_since(last) < Duration::from_secs(rt.cfg.cooldown_secs));
+    if plan.is_noop() || cooling {
+        write_status(state, rt, running, demand.pending, demand.free).await;
+        return Ok(());
     }
 
     if plan.launch > 0 {
@@ -167,6 +183,7 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
         }
         if launched > 0 {
             rt.last_action = Some(Instant::now());
+            rt.last_event = Some(("scale_up".into(), launched, Utc::now().timestamp()));
             audit_scale(state, &rt.cfg, "cloud.scale_up", launched, &demand).await;
             tracing::info!(pool = %rt.cfg.name, provider = rt.driver.provider(), launched, "cloud scaled up");
         }
@@ -198,11 +215,43 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
         }
         if terminated > 0 {
             rt.last_action = Some(Instant::now());
+            rt.last_event = Some(("scale_down".into(), terminated, Utc::now().timestamp()));
             audit_scale(state, &rt.cfg, "cloud.scale_down", terminated, &demand).await;
             tracing::info!(pool = %rt.cfg.name, provider = rt.driver.provider(), terminated, "cloud scaled down");
         }
     }
+    // Publish the post-action snapshot (owned count reflects this tick's changes).
+    write_status(state, rt, running, demand.pending, demand.free).await;
     Ok(())
+}
+
+/// Upsert this pool's current status into the shared snapshot the dashboard's
+/// `GET /cloud/status` reads. Keyed by pool name.
+async fn write_status(state: &AppState, rt: &PoolRuntime, running: i64, pending: i64, free: i64) {
+    let (last_action, last_action_count, last_action_at) = match &rt.last_event {
+        Some((kind, count, at)) => (Some(kind.clone()), Some(*count), Some(*at)),
+        None => (None, None, None),
+    };
+    let view = CloudPoolStatusView {
+        name: rt.cfg.name.clone(),
+        provider: rt.cfg.provider.clone(),
+        agent_pool: rt.cfg.agent_pool.clone(),
+        min: rt.cfg.min.max(0),
+        max: rt.cfg.max.max(0),
+        owned: rt.owned.len() as i64,
+        running,
+        pending,
+        free,
+        last_action,
+        last_action_count,
+        last_action_at,
+    };
+    let mut snap = state.cloud_status.write().await;
+    if let Some(slot) = snap.iter_mut().find(|p| p.name == view.name) {
+        *slot = view;
+    } else {
+        snap.push(view);
+    }
 }
 
 /// Build the launch spec for a pool, reading the per-launch enrollment token

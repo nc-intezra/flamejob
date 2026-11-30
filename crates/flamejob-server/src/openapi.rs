@@ -64,6 +64,7 @@ impl Modify for SecurityAddon {
         crate::routes::import_hashes,
         crate::routes::list_files,
         crate::routes::storage_usage,
+        crate::routes::cloud_status,
         crate::routes::upload_file,
         crate::routes::delete_file,
         crate::routes::events,
