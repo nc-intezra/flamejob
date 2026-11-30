@@ -38,6 +38,12 @@ pub enum Capability {
     /// running job — the "management decree" lever. Deliberately able to act
     /// against fair-share, so every use is audited. Granted to superadmin + admin.
     ManageScheduling,
+    /// View the cloud GPU burst autoscaler's live status (per-pool owned
+    /// instances, demand, last scale action). Read-only today; the future
+    /// cloud-pool mutations (enable/disable, edit caps) will share this
+    /// capability. Granted to superadmin + admin, since the autoscaler spends
+    /// money and manages fleet infrastructure.
+    ManageCloud,
 }
 
 impl Role {
@@ -56,6 +62,7 @@ impl Role {
                 ManageAgents,
                 ManageSettings,
                 ManageScheduling,
+                ManageCloud,
             ],
             // Admin manages users and agents; ViewJobs lets an admin see the
             // job queue they pin to agents (you can't pin what you can't see).
@@ -72,6 +79,7 @@ impl Role {
                 Ingest,
                 ViewDirectoryConfig,
                 ManageScheduling,
+                ManageCloud,
             ],
             Role::Operator => &[SubmitJobs, Ingest, ViewPlaintext, ViewStats, ViewJobs],
             Role::Viewer => &[ViewStats, ViewJobs],
@@ -158,6 +166,12 @@ mod tests {
         assert!(Role::Admin.has(Capability::ViewDirectoryConfig));
         assert!(!Role::Admin.has(Capability::ManageDirectory));
         assert!(!Role::Operator.has(Capability::ViewDirectoryConfig));
+        // ManageCloud: superadmin + admin manage the burst autoscaler; operators
+        // and viewers never see cloud status.
+        assert!(Role::Superadmin.has(Capability::ManageCloud));
+        assert!(Role::Admin.has(Capability::ManageCloud));
+        assert!(!Role::Operator.has(Capability::ManageCloud));
+        assert!(!Role::Viewer.has(Capability::ManageCloud));
         // ManageScheduling (priority override + preemption): superadmin + admin.
         assert!(Role::Superadmin.has(Capability::ManageScheduling));
         assert!(Role::Admin.has(Capability::ManageScheduling));

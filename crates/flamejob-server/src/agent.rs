@@ -307,6 +307,13 @@ impl AgentHub {
         self.inner.lock().await.conns.len()
     }
 
+    /// Free GPU slots per currently-connected agent. The cloud autoscaler
+    /// intersects this with pool membership to size a pool's live free capacity.
+    pub async fn free_slots_by_agent(&self) -> HashMap<Uuid, u32> {
+        let g = self.inner.lock().await;
+        g.conns.iter().map(|(id, c)| (*id, c.slots)).collect()
+    }
+
     /// Total concurrent chunk capacity of the fleet right now: free slots plus
     /// slots already busy with assigned tasks. The scheduler uses this to decide
     /// how many of a job's chunks to keep in flight, so one job fans out across

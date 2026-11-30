@@ -171,6 +171,46 @@ pub struct StorageUsageView {
     pub path: String,
 }
 
+/// Live status of one cloud-backed pool, as the burst autoscaler last observed
+/// it. All instance counts are whole cloud instances.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloudPoolStatusView {
+    /// Cloud pool id (the `[[cloud.pools]]` name).
+    pub name: String,
+    /// Provider id (`runpod`, `nebius`, …).
+    pub provider: String,
+    /// The flamejob agent pool these instances join.
+    pub agent_pool: String,
+    /// Warm floor / cost ceiling (owned instances are kept within).
+    pub min: i64,
+    pub max: i64,
+    /// Instances the autoscaler currently owns for this pool.
+    pub owned: i64,
+    /// Of `owned`, how many the provider reports as running (vs provisioning).
+    pub running: i64,
+    /// Unmet demand this tick, in instances (pending chunks the pool is eligible
+    /// for, over its live free slots; 0 when demand is met).
+    pub pending: i64,
+    /// Free GPU slots currently available in the pool, in instances.
+    pub free: i64,
+    /// Last scale action: `scale_up` / `scale_down`, its instance count, and the
+    /// Unix epoch (seconds) it happened — all null if none yet this run.
+    pub last_action: Option<String>,
+    pub last_action_count: Option<i64>,
+    pub last_action_at: Option<i64>,
+}
+
+/// The cloud burst autoscaler's status for the dashboard panel. `enabled`
+/// reflects `[cloud].enabled`; `pools` is empty when disabled or none are
+/// configured.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloudStatusView {
+    pub enabled: bool,
+    /// Autoscaler tick interval, seconds.
+    pub poll_secs: u64,
+    pub pools: Vec<CloudPoolStatusView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UserCreate {
     pub username: String,

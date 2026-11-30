@@ -2,6 +2,7 @@
 mod agent;
 mod auth;
 mod bootstrap;
+mod cloud;
 mod config;
 mod crypto;
 mod directory;
@@ -47,6 +48,7 @@ async fn main() -> Result<()> {
     bootstrap::ensure_superadmin(&state).await?;
     scheduler::spawn(state.clone());
     telemetry::spawn(state.clone());
+    cloud::spawn(state.clone());
     web::spawn(state.clone());
 
     let app = routes::router(state);
