@@ -9,6 +9,9 @@ pub enum AppError {
     Forbidden(String),
     NotFound(String),
     BadRequest(String),
+    /// Request conflicts with current state — e.g. deleting an agent that is
+    /// still online. Maps to 409.
+    Conflict(String),
     /// Quota/rate backpressure (e.g. a group's max concurrent submitted jobs).
     TooManyRequests(String),
     /// Request well-formed but can't be stored — e.g. the upload would push the
@@ -24,6 +27,7 @@ impl AppError {
             AppError::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m.clone()),
             AppError::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m.clone()),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),
+            AppError::Conflict(m) => (StatusCode::CONFLICT, "conflict", m.clone()),
             AppError::TooManyRequests(m) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_requests",

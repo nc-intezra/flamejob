@@ -443,6 +443,8 @@
   .empty{padding:16px 12px;color:var(--dim);font-style:italic}
   .ctl{display:flex;gap:6px}
   .ctl button{background:var(--panel2);border:1px solid var(--border);color:var(--ink);border-radius:6px;padding:3px 9px;font-size:12px}
+  .agDel{background:var(--panel2);border:1px solid var(--border);color:var(--bad);border-radius:6px;padding:3px 10px;font-size:11px}
+  .agDel:hover{background:var(--bad);border-color:var(--bad);color:#0c1016}
   .ctl button:hover{border-color:var(--accent);color:var(--accent)}
   .ctl button.danger:hover{border-color:var(--bad);color:var(--bad)}
 
@@ -733,7 +735,7 @@
       <div class="head"><span class="t">Agents</span><span class="dim" id="agNote"></span></div>
       <div class="body">
         <table id="agTable">
-          <thead><tr><th>Name</th><th>Status</th><th>Enrolled</th><th>Last seen</th></tr></thead>
+          <thead><tr><th>Name</th><th>Status</th><th>Enrolled</th><th>Last seen</th><th></th></tr></thead>
           <tbody id="agBody"></tbody>
         </table>
       </div>
@@ -1496,11 +1498,31 @@ function renderAgents(agents){
   const online = agents.filter(a=>a.status==="online"||a.status==="busy").length;
   document.getElementById("agNote").textContent = agents.length ? (online+" usable / "+agents.length+" enrolled") : "";
   const body=document.getElementById("agBody");
-  if(!agents.length){ body.innerHTML=`<tr><td colspan="4" class="empty">no agents enrolled</td></tr>`; return; }
-  body.innerHTML = agents.map(a=>`<tr>
+  if(!agents.length){ body.innerHTML=`<tr><td colspan="5" class="empty">no agents enrolled</td></tr>`; return; }
+  const manage = can("manage_agents");
+  body.innerHTML = agents.map(a=>{
+    // A delete control only for offline agents (away/error) — an online agent
+    // would just re-enroll; the server rejects deleting a live one too.
+    const offline = a.status!=="online" && a.status!=="busy";
+    const act = (manage && offline)
+      ? `<button class="agDel" title="Delete this agent (retire a replaced/unused agent)" onclick="deleteAgent('${a.id}', ${JSON.stringify(a.name)})">Delete</button>`
+      : (manage ? `<span class="dim" title="Online agents can't be deleted — take it offline first">—</span>` : "");
+    return `<tr>
     <td>${agentDot(a.status, a.name, a.os)}</td><td class="dim mono">${esc(a.status)}</td>
     <td class="dim num">${a.enrolled_at?new Date(a.enrolled_at).toLocaleString():"—"}</td>
-    <td class="dim num">${a.last_seen?new Date(a.last_seen).toLocaleString():"—"}</td></tr>`).join("");
+    <td class="dim num">${a.last_seen?new Date(a.last_seen).toLocaleString():"—"}</td>
+    <td class="num">${act}</td></tr>`;
+  }).join("");
+}
+async function deleteAgent(id, name){
+  if(!confirm(`Delete agent "${name}"?\n\nThis removes it from the available agents list and from any pools. Jobs pinned to it lose their pin. This cannot be undone.`)) return;
+  try{
+    await api("/agents/"+id, {method:"DELETE"});
+    LAST_AGENTS = await api("/agents");
+    renderAgents(LAST_AGENTS);
+  }catch(err){
+    alert("Could not delete agent: " + (err && err.message ? err.message : err));
+  }
 }
 
 // ---- admin panel (manage_agents / manage_users) ----
