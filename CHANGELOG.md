@@ -14,7 +14,8 @@ simply becomes another agent. A provider-agnostic autoscaler sizes a pool to its
 queue demand, launching instances when work is waiting and releasing them when it
 drains, and spot/preemptible reclaim is survived by the existing keyspace handoff —
 so the cheapest interruptible GPUs are safe for long cracks. Off by default; enable
-it per pool under `[cloud]`.
+it per pool under `[cloud]`. This release also adds **agent lifecycle management** —
+retiring an enrolled agent that has been replaced or is no longer in use.
 
 ### Added
 - **Cloud burst autoscaler** (`[cloud]` config, off by default). Each
@@ -36,6 +37,11 @@ it per pool under `[cloud]`.
   per pool, owned (min–max), running, demand (needed vs free), and the last scale
   action with its time — polled live on the dashboard's refresh tick, and themed to
   match every dashboard theme.
+- **Delete/retire an agent.** `DELETE /agents/{id}` (`ManageAgents`, audited) removes
+  an enrolled agent that is no longer in use — a replaced or superseded hashcat box —
+  from the available-agents list, surfaced as a **Delete** button on offline rows in
+  the Agents panel. An online agent is refused (409) so a live session is never cut;
+  foreign keys clear the agent's pool memberships and null out any job pins.
 
 ### Changed
 - `AppState` carries a cloud-status snapshot the autoscaler refreshes each tick (the
