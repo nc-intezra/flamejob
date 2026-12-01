@@ -810,8 +810,10 @@ pub async fn delete_agent(
     let Some((name, fingerprint)) = row else {
         return Err(AppError::NotFound("agent not found".into()));
     };
-    // Foreign keys clean up the rest: agent_pool_members ON DELETE CASCADE,
-    // jobs.pinned_agent_id ON DELETE SET NULL (a pinned job simply loses its pin).
+    // Foreign keys clean up the rest: agent_pool_members and the agent's
+    // current_devices rows (migration 0013) ON DELETE CASCADE — so its GPUs also
+    // leave the fleet/device view — and jobs.pinned_agent_id ON DELETE SET NULL
+    // (a pinned job simply loses its pin).
     sqlx::query("DELETE FROM agents WHERE id = $1")
         .bind(id)
         .execute(&state.db)
