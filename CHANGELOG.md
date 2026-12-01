@@ -4,6 +4,44 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-11-30
+
+Cloud GPU bursting. flamejob can now grow and shrink its fleet on public-cloud
+GPUs automatically. A flamejob agent is already an ideal burst worker — ephemeral,
+outbound-dialing over WebSocket, identified by its client-cert fingerprint, needing
+no inbound ports — so a GPU instance that boots the agent image and enrolls its cert
+simply becomes another agent. A provider-agnostic autoscaler sizes a pool to its
+queue demand, launching instances when work is waiting and releasing them when it
+drains, and spot/preemptible reclaim is survived by the existing keyspace handoff —
+so the cheapest interruptible GPUs are safe for long cracks. Off by default; enable
+it per pool under `[cloud]`.
+
+### Added
+- **Cloud burst autoscaler** (`[cloud]` config, off by default). Each
+  `[[cloud.pools]]` ties a flamejob agent pool to a cloud provider account and GPU
+  type, with a warm floor (`min`) and a cost ceiling (`max`). A background loop sizes
+  owned instances to the pool's unmet demand — pending chunks the pool is eligible to
+  run, over its live free GPU slots — launching instances (which boot the agent image
+  and dial back in) to cover a shortfall and releasing idle ones back toward `min`.
+  Guard rails: a per-pool **cooldown** between scaling actions and a per-instance
+  **minimum lifetime** before termination, so a spin-up is never paid only to be
+  killed. Every scale action is written to the audit log.
+- **Provider drivers** behind a common `CloudDriver` trait: **RunPod** (cheapest
+  on-demand consumer GPUs — RTX 4090/5090/A6000) and **Nebius** (cheapest
+  preemptible datacenter GPUs). Adding a provider is a new driver `impl`, not a
+  scheduler change. A per-pool `options` map carries provider-specific placement
+  (Nebius: `project_id` / `subnet_id` / `platform`).
+- **Cloud status in the dashboard.** A new **`ManageCloud`** capability (superadmin +
+  admin) gates `GET /cloud/status` and a "Cloud burst autoscaler" panel that shows,
+  per pool, owned (min–max), running, demand (needed vs free), and the last scale
+  action with its time — polled live on the dashboard's refresh tick, and themed to
+  match every dashboard theme.
+
+### Changed
+- `AppState` carries a cloud-status snapshot the autoscaler refreshes each tick (the
+  source for `GET /cloud/status`), and the agent hub exposes per-agent free GPU slots
+  so the autoscaler can size a pool's live spare capacity.
+
 ## [2.3.0] - 2026-11-25
 
 One-command fan-control X server. Active NVIDIA fan control needs a classic Xorg
