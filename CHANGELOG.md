@@ -6,20 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Groundwork for the "custom cracking method" submit option: a single, shared,
-allowlist-first validator for the free-form hashcat argument channel, wired in
-as the authoritative submit-time check and exposed as a live-validation endpoint
-for the UI. This is semi-custom mode — the structured dropdowns stay
-authoritative for the attack identity and resources; custom text may only add
-vetted tuning flags. See `claude/custom-cracking-args-design.md`.
+The "custom cracking method" submit option: compose a job's hashcat arguments
+beyond the dropdowns, two ways. **Semi-custom** keeps the structured dropdowns
+authoritative and lets you add vetted tuning flags; **full-custom** lets you type
+the whole hashcat command, which the server parses and resolves back to the
+structured job (attack mode, ingested wordlist/rule files, mask). One shared,
+allowlist-first `hcargs` validator is the authoritative submit-time check and
+also backs a live-validation endpoint for the dashboard. See
+`claude/custom-cracking-args-design.md`.
 
 ### Added
+- **Custom-args in the dashboard submit panel.** A three-way **Structured /
+  Semi-custom / Full custom** selector. Semi-custom adds a monospace tuning-flags
+  field; full-custom adds a command field with read-only derived values
+  (attack mode, resolved resources, mask). Both validate live (debounced) against
+  the endpoint with per-token error chips and an effective-command preview, and
+  disable submit while anything is invalid. Editing a custom field lifts the
+  submit panel into focus (expand-in-place), dimming the rest of the dashboard.
+- **Full-custom command mode.** The typed command is re-parsed authoritatively on
+  the server: `-a` sets the attack mode (`-a 0`/`-a 3` supported), a typed `-m` is
+  checked against the selected hashlist's hash type, and positional/`-r` resource
+  **names are resolved to ingested file ids** by kind. Names aren't unique, so an
+  ambiguous name is rejected — disambiguate with `@wordlist:<id>` / `@rule:<id>`.
+  Downstream job execution is unchanged: resolution populates the existing
+  `JobConfig` fields.
 - **`POST /jobs/args/validate`** (gated on `SubmitJobs`, no side effects):
-  live-validates a free-form hashcat argument string and returns per-token
-  diagnostics plus a preview of the effective command, for the submit form's
-  custom-args field. Backed by the new pure `hcargs` validator (option
-  catalogue + shell-free tokenizer + value/type and attack-mode cross-checks),
-  which is unit-tested including abuse cases.
+  live-validates a custom hashcat argument string and returns per-token
+  diagnostics plus a preview of the effective command. In full-custom mode it also
+  resolves resources and returns the derived config for the UI's read-only
+  dropdowns. Backed by the pure `hcargs` validator (option catalogue + shell-free
+  tokenizer + full-command parser + value/type and attack-mode cross-checks),
+  unit-tested including abuse cases.
+- **`JobConfig.arg_mode` + `custom_raw`** (back-compat, no migration — they ride in
+  the config JSON and default to `structured`): provenance for how a job's config
+  was composed, and the command as typed, for audit and re-editing.
 
 ### Security
 - **FJ-004 — argument injection into hashcat via `JobConfig.extra_args`.** The

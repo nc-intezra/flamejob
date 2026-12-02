@@ -810,6 +810,302 @@ pub fn effective_preview(attack_mode: i16, extra: &[String]) -> Vec<String> {
     v
 }
 
+/// A wordlist/rule reference parsed from a full-custom command. `hcargs` is
+/// DB-free: it only parses the reference, leaving resolution against the
+/// ingested files to the caller. A plain token is a name; `@wordlist:<uuid>` /
+/// `@rule:<uuid>` carries an explicit id (for disambiguation when names clash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRef {
+    /// The reference exactly as typed.
+    pub raw: String,
+    /// The id, when the token was an `@kind:<uuid>` reference that parsed.
+    pub explicit_id: Option<uuid::Uuid>,
+}
+
+impl ResourceRef {
+    fn looks_explicit(raw: &str) -> bool {
+        raw.starts_with("@wordlist:") || raw.starts_with("@rule:")
+    }
+
+    fn parse(raw: &str) -> Self {
+        let id = raw
+            .strip_prefix("@wordlist:")
+            .or_else(|| raw.strip_prefix("@rule:"))
+            .and_then(|s| uuid::Uuid::parse_str(s).ok());
+        ResourceRef {
+            raw: raw.to_string(),
+            explicit_id: id,
+        }
+    }
+}
+
+/// The result of parsing a full-custom hashcat command. The attack identity and
+/// resource references are extracted; tuning flags are validated through the
+/// same semi-custom allowlist and returned in `extra_args`. The caller resolves
+/// `wordlist`/`rules` to file ids and checks `hash_type` against the hashlist.
+#[derive(Debug, Clone)]
+pub struct FullParse {
+    pub ok: bool,
+    pub attack_mode: Option<i16>,
+    pub hash_type: Option<i32>,
+    pub wordlist: Option<ResourceRef>,
+    pub rules: Vec<ResourceRef>,
+    pub mask: Option<String>,
+    pub extra_args: Vec<String>,
+    pub errors: Vec<Diagnostic>,
+}
+
+impl FullParse {
+    /// A single human-readable line summarising the rejections, for an API
+    /// error body.
+    pub fn error_summary(&self) -> String {
+        if self.errors.is_empty() {
+            return "invalid custom command".to_string();
+        }
+        let joined = self
+            .errors
+            .iter()
+            .map(|d| format!("`{}`: {}", d.token, d.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("custom command rejected — {joined}")
+    }
+}
+
+/// Parse a full-custom command (the whole hashcat invocation, typed by the
+/// operator) into its identity, resources and tuning flags. Pure and
+/// deterministic; DB-free. Supports the attack modes the backend can represent:
+/// `-a 0` (wordlist, optional `-r` rules) and `-a 3` (mask). Tuning flags are
+/// validated via the same allowlist as semi-custom mode; `-m`/`-a`/`-r` and the
+/// single positional (wordlist name or mask literal) are extracted.
+pub fn parse_full(tokens: &[String]) -> FullParse {
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut attack_mode: Option<i16> = None;
+    let mut hash_type: Option<i32> = None;
+    let mut positionals: Vec<(usize, String)> = Vec::new();
+    let mut rules: Vec<ResourceRef> = Vec::new();
+    // Non-identity options (and their values) are deferred to the semi-custom
+    // validator so tuning flags share one allowlist and one set of rules.
+    let mut rest: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let idx = i;
+        let tok = tokens[idx].clone();
+        i += 1;
+
+        if tok.is_empty() {
+            errors.push(diag(idx, &tok, "empty argument"));
+            continue;
+        }
+        if !tok.starts_with('-') {
+            positionals.push((idx, tok));
+            continue;
+        }
+
+        let (spec_opt, name_disp, inline_val): (Option<&OptSpec>, String, Option<String>) =
+            if let Some(after) = tok.strip_prefix("--") {
+                if after.is_empty() {
+                    errors.push(diag(idx, &tok, "`--` is not a valid option"));
+                    continue;
+                }
+                match after.split_once('=') {
+                    Some((n, v)) => (lookup_long(n), format!("--{n}"), Some(v.to_string())),
+                    None => (lookup_long(after), format!("--{after}"), None),
+                }
+            } else {
+                let mut chars = tok[1..].chars();
+                let c = match chars.next() {
+                    Some(c) => c,
+                    None => {
+                        errors.push(diag(idx, &tok, "`-` is not a valid option"));
+                        continue;
+                    }
+                };
+                let attached: String = chars.collect();
+                let val = if attached.is_empty() {
+                    None
+                } else {
+                    Some(attached)
+                };
+                (lookup_short(c), format!("-{c}"), val)
+            };
+
+        let spec = match spec_opt {
+            Some(s) => s,
+            None => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("unknown or unsupported option {name_disp}"),
+                ));
+                continue;
+            }
+        };
+
+        // Identity / resource options are extracted here; everything else is
+        // deferred to the semi-custom validator below.
+        if matches!(spec.long, "hash-type" | "attack-mode" | "rules-file") {
+            let value = if let Some(v) = inline_val {
+                v
+            } else if i < tokens.len() {
+                let v = tokens[i].clone();
+                i += 1;
+                v
+            } else {
+                errors.push(diag(idx, &tok, format!("{name_disp} expects a value")));
+                continue;
+            };
+            if value.is_empty() {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("{name_disp} expects a non-empty value"),
+                ));
+                continue;
+            }
+            match spec.long {
+                "hash-type" => match value.parse::<i32>() {
+                    Ok(v) => hash_type = Some(v),
+                    Err(_) => errors.push(diag(
+                        idx,
+                        &tok,
+                        format!("-m expects an integer, got `{value}`"),
+                    )),
+                },
+                "attack-mode" => match value.parse::<i16>() {
+                    Ok(v) => attack_mode = Some(v),
+                    Err(_) => errors.push(diag(
+                        idx,
+                        &tok,
+                        format!("-a expects an integer, got `{value}`"),
+                    )),
+                },
+                "rules-file" => {
+                    if ResourceRef::looks_explicit(&value)
+                        && ResourceRef::parse(&value).explicit_id.is_none()
+                    {
+                        errors.push(diag(
+                            idx,
+                            &tok,
+                            format!("invalid reference `{value}` (expected @rule:<uuid>)"),
+                        ));
+                    } else {
+                        rules.push(ResourceRef::parse(&value));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
+
+        // Defer to the semi-custom validator: push the option and, when it takes
+        // a separate value token, that too.
+        rest.push(tok);
+        if spec.value != Flag && inline_val.is_none() && i < tokens.len() {
+            rest.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+
+    let am = match attack_mode {
+        Some(a) if a == 0 || a == 3 => Some(a),
+        Some(other) => {
+            errors.push(diag(
+                0,
+                &format!("-a {other}"),
+                "full-custom mode supports only -a 0 (wordlist) or -a 3 (mask)",
+            ));
+            None
+        }
+        None => {
+            errors.push(diag(
+                0,
+                "-a",
+                "missing required -a (attack mode): use -a 0 (wordlist) or -a 3 (mask)",
+            ));
+            None
+        }
+    };
+
+    // Tuning flags share the semi-custom allowlist and attack-mode cross-checks.
+    let semi = validate(
+        &rest,
+        &Ctx {
+            attack_mode: am.unwrap_or(0),
+        },
+    );
+    errors.extend(semi.errors);
+    let extra_args = semi.normalized;
+
+    let mut wordlist = None;
+    let mut mask = None;
+    match am {
+        Some(0) => {
+            if positionals.is_empty() {
+                errors.push(diag(
+                    0,
+                    "(wordlist)",
+                    "a wordlist attack (-a 0) needs one wordlist — name it, or use @wordlist:<id>",
+                ));
+            } else {
+                let (pidx, praw) = positionals[0].clone();
+                if ResourceRef::looks_explicit(&praw)
+                    && ResourceRef::parse(&praw).explicit_id.is_none()
+                {
+                    errors.push(diag(
+                        pidx,
+                        &praw,
+                        "invalid reference (expected @wordlist:<uuid>)",
+                    ));
+                } else {
+                    wordlist = Some(ResourceRef::parse(&praw));
+                }
+                for (eidx, eraw) in positionals.iter().skip(1) {
+                    errors.push(diag(
+                        *eidx,
+                        eraw,
+                        "unexpected extra positional — a wordlist attack takes one wordlist",
+                    ));
+                }
+            }
+        }
+        Some(3) => {
+            if !rules.is_empty() {
+                errors.push(diag(
+                    0,
+                    "-r",
+                    "rules (-r) don't apply to a mask attack (-a 3)",
+                ));
+            }
+            if positionals.is_empty() {
+                errors.push(diag(0, "(mask)", "a mask attack (-a 3) needs one mask"));
+            } else {
+                mask = Some(positionals[0].1.clone());
+                for (eidx, eraw) in positionals.iter().skip(1) {
+                    errors.push(diag(
+                        *eidx,
+                        eraw,
+                        "unexpected extra positional — a mask attack takes one mask",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    FullParse {
+        ok: errors.is_empty(),
+        attack_mode: am,
+        hash_type,
+        wordlist,
+        rules,
+        mask,
+        extra_args,
+        errors,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,5 +1284,148 @@ mod tests {
         assert_eq!(p[0], "hashcat");
         assert!(p.contains(&"--quiet".to_string()));
         assert_eq!(p.last().unwrap(), "-O");
+    }
+
+    // ---- full-custom parser ----
+
+    #[test]
+    fn full_wordlist_attack_parses() {
+        let p = parse_full(&toks(&["-m", "1000", "-a", "0", "rockyou.txt", "-O"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.attack_mode, Some(0));
+        assert_eq!(p.hash_type, Some(1000));
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "rockyou.txt");
+        assert!(p.mask.is_none());
+        assert_eq!(p.extra_args, toks(&["-O"]));
+    }
+
+    #[test]
+    fn full_wordlist_with_rules() {
+        let p = parse_full(&toks(&[
+            "-a",
+            "0",
+            "rockyou.txt",
+            "-r",
+            "best64.rule",
+            "-r",
+            "d3ad0ne.rule",
+        ]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.rules.len(), 2);
+        assert_eq!(p.rules[1].raw, "d3ad0ne.rule");
+    }
+
+    #[test]
+    fn full_mask_attack_parses() {
+        let p = parse_full(&toks(&["-a", "3", "?u?l?l?l?d?d"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.attack_mode, Some(3));
+        assert_eq!(p.mask.as_deref(), Some("?u?l?l?l?d?d"));
+        assert!(p.wordlist.is_none());
+    }
+
+    #[test]
+    fn full_rejects_rules_on_mask_attack() {
+        let p = parse_full(&toks(&["-a", "3", "?d?d", "-r", "x.rule"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("don't apply to a mask")));
+    }
+
+    #[test]
+    fn full_requires_attack_mode() {
+        let p = parse_full(&toks(&["rockyou.txt"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("missing required -a")));
+    }
+
+    #[test]
+    fn full_rejects_unsupported_attack_mode() {
+        let p = parse_full(&toks(&["-a", "1", "a.txt", "b.txt"]));
+        assert!(!p.ok);
+        assert!(p.errors.iter().any(|e| e.reason.contains("only -a 0")));
+    }
+
+    #[test]
+    fn full_rejects_missing_wordlist() {
+        let p = parse_full(&toks(&["-a", "0"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("needs one wordlist")));
+    }
+
+    #[test]
+    fn full_rejects_extra_positional() {
+        let p = parse_full(&toks(&["-a", "0", "a.txt", "b.txt"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("extra positional")));
+    }
+
+    #[test]
+    fn full_rejects_managed_option_in_command() {
+        let p = parse_full(&toks(&["-a", "0", "rockyou.txt", "--session", "pwn"]));
+        assert!(!p.ok);
+        assert!(p.errors.iter().any(|e| e.reason.contains("flamejob")));
+    }
+
+    #[test]
+    fn full_rejects_dangerous_option_in_command() {
+        let p = parse_full(&toks(&["-a", "0", "rockyou.txt", "--outfile=/tmp/x"]));
+        assert!(!p.ok);
+    }
+
+    #[test]
+    fn full_tuning_cross_checks_use_parsed_attack_mode() {
+        // --increment-max is mask-only; valid under -a 3, rejected under -a 0.
+        let good = parse_full(&toks(&[
+            "-a",
+            "3",
+            "?d?d?d",
+            "--increment",
+            "--increment-max",
+            "6",
+        ]));
+        assert!(good.ok, "errors: {:?}", good.errors);
+        let bad = parse_full(&toks(&["-a", "0", "rockyou.txt", "--increment-max", "6"]));
+        assert!(!bad.ok);
+        assert!(bad.errors.iter().any(|e| e.reason.contains("mask")));
+    }
+
+    #[test]
+    fn full_explicit_wordlist_reference() {
+        let id = uuid::Uuid::nil();
+        let p = parse_full(&toks(&["-a", "0", &format!("@wordlist:{id}")]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.wordlist.as_ref().unwrap().explicit_id, Some(id));
+    }
+
+    #[test]
+    fn full_rejects_bad_explicit_reference() {
+        let p = parse_full(&toks(&["-a", "0", "@wordlist:not-a-uuid"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("invalid reference")));
+    }
+
+    #[test]
+    fn full_m_not_integer_errors() {
+        let p = parse_full(&toks(&["-m", "NTLM", "-a", "0", "rockyou.txt"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("-m expects an integer")));
     }
 }

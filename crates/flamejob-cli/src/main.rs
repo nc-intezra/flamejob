@@ -250,6 +250,8 @@ async fn main() -> Result<()> {
                         rule_file_ids,
                         mask,
                         extra_args: vec![],
+                        custom_raw: None,
+                        arg_mode: Default::default(),
                     },
                 };
                 let job = client.create_job(&req).await?;
