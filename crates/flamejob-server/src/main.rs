@@ -8,6 +8,7 @@ mod crypto;
 mod directory;
 mod error;
 mod fairness;
+mod hcargs;
 mod metrics;
 mod openapi;
 mod pki;
