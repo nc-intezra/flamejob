@@ -746,7 +746,8 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
                 .into_iter()
                 .map(|m| to_device_view(agent_name, m))
                 .collect::<Vec<_>>();
-            crate::telemetry::record(state, &devices).await;
+            // Tag the devices with this agent so they cascade-delete with it.
+            crate::telemetry::record(state, &devices, Some(agent_id)).await;
         }
         AgentMsg::TaskDone { task_id, state: st } => {
             let ts = parse_task_state(&st);
