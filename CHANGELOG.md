@@ -42,6 +42,11 @@ retiring an enrolled agent that has been replaced or is no longer in use.
   from the available-agents list, surfaced as a **Delete** button on offline rows in
   the Agents panel. An online agent is refused (409) so a live session is never cut;
   foreign keys clear the agent's pool memberships and null out any job pins.
+- **Retired agents leave the fleet view too.** `current_devices` now carries the
+  reporting agent (migration 0013, `ON DELETE CASCADE`), so deleting an agent also
+  drops its GPUs from the current-device snapshot / fleet grid — not just the agents
+  list. The server's own local GPUs are unaffected; device history (`metric_samples`)
+  is retained.
 
 ### Changed
 - `AppState` carries a cloud-status snapshot the autoscaler refreshes each tick (the
