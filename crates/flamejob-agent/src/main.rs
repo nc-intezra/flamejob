@@ -555,14 +555,14 @@ async fn compute_keyspace(
     task: &AgentTask,
     data_dir: &Path,
 ) -> u64 {
-    let (primary, rules) = match resolve_task(server, cert_pem, data_dir, task).await {
+    let (primary, secondary, rules) = match resolve_task(server, cert_pem, data_dir, task).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "keyspace file fetch failed");
             return 0;
         }
     };
-    let rt = runner_task(task, data_dir, primary, rules);
+    let rt = runner_task(task, data_dir, primary, secondary, rules);
     runner.keyspace(&rt).await.unwrap_or(0)
 }
 
@@ -609,17 +609,28 @@ async fn resolve_task(
     cert_pem: &str,
     data_dir: &Path,
     task: &AgentTask,
-) -> Result<(String, Vec<String>)> {
-    let primary = if let Some(mask) = &task.mask {
-        mask.clone()
-    } else if let Some(wid) = task.wordlist {
-        ensure_file(server, cert_pem, data_dir, wid)
-            .await?
-            .display()
-            .to_string()
-    } else {
-        anyhow::bail!("task has neither wordlist nor mask");
+) -> Result<(String, Option<String>, Vec<String>)> {
+    let dict1 = match task.wordlist {
+        Some(wid) => Some(
+            ensure_file(server, cert_pem, data_dir, wid)
+                .await?
+                .display()
+                .to_string(),
+        ),
+        None => None,
     };
+    let dict2 = match task.wordlist2 {
+        Some(wid) => Some(
+            ensure_file(server, cert_pem, data_dir, wid)
+                .await?
+                .display()
+                .to_string(),
+        ),
+        None => None,
+    };
+    let (primary, secondary) =
+        flamejob_core::order_positionals(task.attack_mode, dict1, dict2, task.mask.clone());
+    let primary = primary.ok_or_else(|| anyhow::anyhow!("task has no wordlist or mask"))?;
     let mut rules = Vec::new();
     for rid in &task.rules {
         rules.push(
@@ -629,7 +640,7 @@ async fn resolve_task(
                 .to_string(),
         );
     }
-    Ok((primary, rules))
+    Ok((primary, secondary, rules))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,7 +672,8 @@ async fn run_task(
         return;
     }
 
-    let (primary, rules) = match resolve_task(&server, &cert_pem, &data_dir, &task).await {
+    let (primary, secondary, rules) = match resolve_task(&server, &cert_pem, &data_dir, &task).await
+    {
         Ok(v) => v,
         Err(e) => {
             out_tx
@@ -674,7 +686,7 @@ async fn run_task(
             return;
         }
     };
-    let rt = runner_task(&task, &data_dir, primary, rules);
+    let rt = runner_task(&task, &data_dir, primary, secondary, rules);
     let (tx, mut rx) = mpsc::channel(64);
     let handle = match runner.start(&rt, tx).await {
         Ok(h) => h,
@@ -782,6 +794,7 @@ fn runner_task(
     task: &AgentTask,
     data_dir: &Path,
     primary: String,
+    secondary: Option<String>,
     rules: Vec<String>,
 ) -> RunnerTask {
     let hash_file = data_dir
@@ -793,6 +806,7 @@ fn runner_task(
         attack_mode: task.attack_mode,
         hash_file: hash_file.display().to_string(),
         primary,
+        secondary,
         rules,
         keyspace_offset: task.keyspace_offset,
         keyspace_len: task.keyspace_len,

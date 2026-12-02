@@ -78,6 +78,10 @@ pub fn build_args(task: &RunnerTask, paths: &RunnerPaths, session: &str) -> Vec<
         task.hash_file.clone(),
         task.primary.clone(),
     ];
+    // Second positional for combinator (-a 1) / hybrid (-a 6/-a 7) attacks.
+    if let Some(sec) = &task.secondary {
+        args.push(sec.clone());
+    }
     for r in &task.rules {
         args.push("-r".into());
         args.push(r.clone());
@@ -166,15 +170,19 @@ fn parse_status(line: &str, task_id: Uuid) -> Option<StatusUpdate> {
 #[async_trait]
 impl Runner for LocalRunner {
     async fn keyspace(&self, task: &RunnerTask) -> Result<u64> {
+        let mut kargs: Vec<String> = vec![
+            "--keyspace".into(),
+            "-m".into(),
+            task.hash_type.to_string(),
+            "-a".into(),
+            task.attack_mode.to_string(),
+            task.primary.clone(),
+        ];
+        if let Some(sec) = &task.secondary {
+            kargs.push(sec.clone());
+        }
         let output = Command::new(&self.hashcat_bin)
-            .args([
-                "--keyspace",
-                "-m",
-                &task.hash_type.to_string(),
-                "-a",
-                &task.attack_mode.to_string(),
-                &task.primary,
-            ])
+            .args(&kargs)
             .output()
             .await
             .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
@@ -260,6 +268,7 @@ mod tests {
             attack_mode: 0,
             hash_file: "/tmp/hashes".into(),
             primary: "/tmp/rockyou.txt".into(),
+            secondary: None,
             rules: vec!["/tmp/best64.rule".into()],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -276,6 +285,35 @@ mod tests {
         assert!(args.contains(&"--status-json".to_string()));
         assert!(args.contains(&"-m".to_string()));
         assert!(args.iter().any(|a| a == "/tmp/best64.rule"));
+    }
+
+    #[test]
+    fn combinator_appends_second_positional_after_first() {
+        // -a 1: both wordlists are positionals, in order (left then right),
+        // right after the hash file.
+        let task = RunnerTask {
+            task_id: uuid::Uuid::nil(),
+            hash_type: 0,
+            attack_mode: 1,
+            hash_file: "/tmp/hashes".into(),
+            primary: "/tmp/left.txt".into(),
+            secondary: Some("/tmp/right.txt".into()),
+            rules: vec![],
+            keyspace_offset: 0,
+            keyspace_len: 0,
+            extra_args: vec![],
+            pinned_agent_id: None,
+            allowed_agents: None,
+        };
+        let paths = RunnerPaths {
+            potfile: "/v/pot".into(),
+            outfile: "/v/out".into(),
+            restore: "/v/restore".into(),
+        };
+        let args = build_args(&task, &paths, "sess");
+        let hi = args.iter().position(|a| a == "/tmp/hashes").unwrap();
+        assert_eq!(args[hi + 1], "/tmp/left.txt");
+        assert_eq!(args[hi + 2], "/tmp/right.txt");
     }
 
     #[test]

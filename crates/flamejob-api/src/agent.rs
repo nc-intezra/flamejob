@@ -71,6 +71,10 @@ pub struct AgentTask {
     pub mask: Option<String>,
     /// Wordlist file id the agent downloads from the control plane.
     pub wordlist: Option<Uuid>,
+    /// Second wordlist file id, for combinator attacks (`-a 1`). The agent
+    /// orders the positionals by `attack_mode` (see `order_positionals`).
+    #[serde(default)]
+    pub wordlist2: Option<Uuid>,
     /// Rule file ids the agent downloads from the control plane.
     pub rules: Vec<Uuid>,
     pub keyspace_offset: i64,

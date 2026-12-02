@@ -4,6 +4,21 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Combinator and hybrid attacks in full-custom mode.** The full-custom command
+  field now accepts `-a 1` (combinator: two wordlists), `-a 6` (hybrid
+  wordlist + mask), and `-a 7` (hybrid mask + wordlist), alongside `-a 0` and
+  `-a 3`. The typed command's two positionals are parsed, resolved against the
+  ingested files, and ordered for the attack. `JobConfig` gains
+  `wordlist_file_id2` (the combinator right-hand dictionary; serde-default, no
+  migration). Positional ordering lives in one shared helper
+  (`order_positionals`) used by both the control plane and the remote agent, so
+  they can't diverge. `-r` rule files stay wordlist-only (`-a 0`); combinator
+  rule-left/right (`-j`/`-k`) now validate since `-a 1` is reachable. The submit
+  form's derived summary shows the second wordlist.
+
 ## [2.5.0] - 2026-12-02
 
 A security-hardening and feature release: it closes the FJ-004 hashcat argument

@@ -31,6 +31,7 @@ struct JobInputs {
     attack_mode: i16,
     hash_file: String,
     primary: String,
+    secondary: Option<String>,
     rules: Vec<String>,
     extra_args: Vec<String>,
     total_keyspace: i64,
@@ -560,15 +561,34 @@ impl Scheduler {
         }
         tokio::fs::write(&hash_file, body).await?;
 
-        let primary = if let Some(mask) = cfg.mask.clone() {
-            mask
-        } else if let Some(wid) = cfg.wordlist_file_id {
-            file_path(&self.state.db, wid)
-                .await?
-                .ok_or_else(|| anyhow!("wordlist file {wid} not found"))?
-        } else {
-            return Err(anyhow!("job has neither wordlist nor mask"));
+        // Resolve dictionaries and mask, then order the positionals for the
+        // attack mode. `order_positionals` is the single source of truth, shared
+        // with the remote agent so the two can't diverge.
+        let dict1 = match cfg.wordlist_file_id {
+            Some(wid) => Some(
+                file_path(&self.state.db, wid)
+                    .await?
+                    .ok_or_else(|| anyhow!("wordlist file {wid} not found"))?,
+            ),
+            None => None,
         };
+        let dict2 = match cfg.wordlist_file_id2 {
+            Some(wid) => Some(
+                file_path(&self.state.db, wid)
+                    .await?
+                    .ok_or_else(|| anyhow!("wordlist file {wid} not found"))?,
+            ),
+            None => None,
+        };
+        let (primary, secondary) =
+            flamejob_core::order_positionals(attack_mode, dict1, dict2, cfg.mask.clone());
+        let primary =
+            primary.ok_or_else(|| anyhow!("job has no primary input (wordlist or mask)"))?;
+        if matches!(attack_mode, 1 | 6 | 7) && secondary.is_none() {
+            return Err(anyhow!(
+                "attack mode {attack_mode} needs a second input (combinator/hybrid)"
+            ));
+        }
         let mut rules = Vec::new();
         for rid in &cfg.rule_file_ids {
             if let Some(p) = file_path(&self.state.db, *rid).await? {
@@ -583,6 +603,7 @@ impl Scheduler {
             attack_mode,
             hash_file: hash_file.clone(),
             primary: primary.clone(),
+            secondary: secondary.clone(),
             rules: rules.clone(),
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -602,6 +623,7 @@ impl Scheduler {
             attack_mode,
             hash_file,
             primary,
+            secondary,
             rules,
             extra_args: cfg.extra_args,
             total_keyspace,
@@ -674,6 +696,7 @@ impl Scheduler {
             attack_mode: inputs.attack_mode,
             hash_file: inputs.hash_file.clone(),
             primary: inputs.primary.clone(),
+            secondary: inputs.secondary.clone(),
             rules: inputs.rules.clone(),
             keyspace_offset: offset,
             keyspace_len: len,
