@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/devices", get(list_devices))
         .route("/devices/:name/history", get(device_history))
         .route("/agents", get(crate::agent::list_agents))
+        .route("/agents/:id", delete(delete_agent))
         .route("/agent/enroll", post(crate::agent::enroll))
         .route("/agent/stream", get(crate::agent::agent_stream))
         .route("/agent/files/:id", get(crate::agent::download_file))
@@ -776,6 +777,58 @@ async fn unpin_job(
         .execute(&state.db)
         .await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+#[utoipa::path(
+    delete, path = "/agents/{id}", tag = "agents", security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "Agent id")),
+    responses(
+        (status = 204, description = "Agent deleted"),
+        (status = 404, description = "Agent not found"),
+        (status = 409, description = "Agent is currently online; take it offline first")
+    )
+)]
+pub async fn delete_agent(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    auth.require(Capability::ManageAgents)?;
+    // Only a disconnected agent may be deleted: a live agent would simply
+    // re-enroll on its next frame, and cutting its row mid-session is a footgun.
+    // Retire/replace the agent (stop its process) first, then delete the entry.
+    if state.agents.live().await.contains_key(&id) {
+        return Err(AppError::Conflict(
+            "agent is online; take it offline before deleting".into(),
+        ));
+    }
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT name, fingerprint FROM agents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((name, fingerprint)) = row else {
+        return Err(AppError::NotFound("agent not found".into()));
+    };
+    // Foreign keys clean up the rest: agent_pool_members and the agent's
+    // current_devices rows (migration 0013) ON DELETE CASCADE — so its GPUs also
+    // leave the fleet/device view — and jobs.pinned_agent_id ON DELETE SET NULL
+    // (a pinned job simply loses its pin).
+    sqlx::query("DELETE FROM agents WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    // Privileged mutation → audit it.
+    let _ = sqlx::query(
+        "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+         VALUES ($1, 'agent.delete', 'agent', $2, 'ok', $3)",
+    )
+    .bind(auth.id)
+    .bind(id.to_string())
+    .bind(serde_json::json!({ "name": name, "fingerprint": fingerprint }))
+    .execute(&state.db)
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- hashlists ----

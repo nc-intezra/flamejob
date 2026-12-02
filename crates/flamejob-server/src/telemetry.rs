@@ -12,6 +12,7 @@ use flamejob_api::DeviceView;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::Nvml;
 use sysinfo::System;
+use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -29,7 +30,8 @@ pub fn spawn(state: AppState) {
         let mut sys = System::new();
         loop {
             let devices = collect(nvml.as_ref(), &mut sys);
-            record(&state, &devices).await;
+            // Local collector devices belong to the server, not an agent.
+            record(&state, &devices, None).await;
             *state.devices.write().await = devices;
             tokio::time::sleep(interval).await;
         }
@@ -37,10 +39,13 @@ pub fn spawn(state: AppState) {
 }
 
 /// Export Prometheus gauges and append a sample row for each device. Shared by
-/// the local collector and the remote-agent telemetry ingest path.
-pub(crate) async fn record(state: &AppState, devices: &[DeviceView]) {
+/// the local collector and the remote-agent telemetry ingest path. `agent_id` is
+/// the reporting agent for the remote path, or `None` for the server's own local
+/// GPUs — it tags each `current_devices` row so that deleting an agent also
+/// removes its devices from the snapshot (migration 0013).
+pub(crate) async fn record(state: &AppState, devices: &[DeviceView], agent_id: Option<Uuid>) {
     export_gauges(devices);
-    persist(state, devices).await;
+    persist(state, devices, agent_id).await;
 }
 
 /// Build the current device list: every NVML GPU plus the host CPU/RAM.
@@ -100,7 +105,7 @@ fn export_gauges(devices: &[DeviceView]) {
 
 /// Append each sample to `metric_samples` and upsert the `current_devices`
 /// snapshot. Failures are logged at debug and never stall collection.
-async fn persist(state: &AppState, devices: &[DeviceView]) {
+async fn persist(state: &AppState, devices: &[DeviceView], agent_id: Option<Uuid>) {
     for d in devices {
         if let Err(e) = sqlx::query(
             "INSERT INTO metric_samples \
@@ -127,13 +132,14 @@ async fn persist(state: &AppState, devices: &[DeviceView]) {
         }
         let _ = sqlx::query(
             "INSERT INTO current_devices \
-             (name, kind, temp, util, mem_used, mem_total, pstate, power_w, fan, clock_mhz, mem_clock_mhz, hashrate, updated_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, now()) \
+             (name, kind, temp, util, mem_used, mem_total, pstate, power_w, fan, clock_mhz, mem_clock_mhz, hashrate, agent_id, updated_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, now()) \
              ON CONFLICT (name) DO UPDATE SET \
                kind=EXCLUDED.kind, temp=EXCLUDED.temp, util=EXCLUDED.util, \
                mem_used=EXCLUDED.mem_used, mem_total=EXCLUDED.mem_total, pstate=EXCLUDED.pstate, \
                power_w=EXCLUDED.power_w, fan=EXCLUDED.fan, clock_mhz=EXCLUDED.clock_mhz, \
-               mem_clock_mhz=EXCLUDED.mem_clock_mhz, hashrate=EXCLUDED.hashrate, updated_at=now()",
+               mem_clock_mhz=EXCLUDED.mem_clock_mhz, hashrate=EXCLUDED.hashrate, \
+               agent_id=EXCLUDED.agent_id, updated_at=now()",
         )
         .bind(&d.name)
         .bind(&d.kind)
@@ -147,6 +153,7 @@ async fn persist(state: &AppState, devices: &[DeviceView]) {
         .bind(d.clock_mhz)
         .bind(d.mem_clock_mhz)
         .bind(d.hashrate)
+        .bind(agent_id)
         .execute(&state.db)
         .await;
     }
