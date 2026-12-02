@@ -46,6 +46,7 @@ impl Modify for SecurityAddon {
         crate::routes::revoke_api_key,
         crate::routes::list_jobs,
         crate::routes::create_job,
+        crate::routes::validate_args,
         crate::routes::clear_finished_jobs,
         crate::routes::list_job_history,
         crate::routes::get_job,

@@ -122,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/api-keys", get(list_api_keys).post(create_api_key))
         .route("/auth/api-keys/:id", delete(revoke_api_key))
         .route("/jobs", get(list_jobs).post(create_job))
+        .route("/jobs/args/validate", post(validate_args))
         .route("/jobs/clear", post(clear_finished_jobs))
         .route("/jobs/history", get(list_job_history))
         .route("/jobs/:id", get(get_job).patch(patch_job))
@@ -432,6 +433,21 @@ async fn create_job(
     Json(body): Json<JobCreate>,
 ) -> Result<(StatusCode, Json<JobView>), AppError> {
     auth.require(Capability::SubmitJobs)?;
+    // Validate the free-form hashcat argument channel before it is ever stored.
+    // `config.extra_args` is appended verbatim to the hashcat argv on the runner
+    // (flamejob-runner::build_args); unchecked, a SubmitJobs client could
+    // override flamejob-managed flags or point hashcat at arbitrary agent files
+    // (security-audit finding FJ-004). The allowlist validator runs on EVERY
+    // submission — UI or raw API — so this is the authoritative trust boundary.
+    let report = crate::hcargs::validate(
+        &body.config.extra_args,
+        &crate::hcargs::Ctx {
+            attack_mode: body.attack_mode,
+        },
+    );
+    if !report.ok {
+        return Err(AppError::BadRequest(report.error_summary()));
+    }
     let id = Uuid::new_v4();
     let priority = body.priority.unwrap_or(100);
     let config =
@@ -507,6 +523,47 @@ async fn create_job(
         running_agents: Vec::new(),
     };
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// POST /jobs/args/validate — live-validate a free-form hashcat argument string
+/// (the "custom cracking method" field) in semi-custom mode, returning per-token
+/// diagnostics and a preview of the effective command. Side-effect free; the
+/// authoritative check runs again in `create_job`. Gated on `SubmitJobs`.
+#[utoipa::path(
+    post, path = "/jobs/args/validate", tag = "jobs", security(("bearer" = [])),
+    request_body = ArgValidateRequest,
+    responses(
+        (status = 200, body = ArgValidateResponse, description = "Validation verdict (no side effects)"),
+        (status = 403, description = "Missing SubmitJobs")
+    )
+)]
+async fn validate_args(
+    auth: AuthUser,
+    Json(body): Json<ArgValidateRequest>,
+) -> Result<Json<ArgValidateResponse>, AppError> {
+    auth.require(Capability::SubmitJobs)?;
+    let tokens = crate::hcargs::tokenize(&body.raw);
+    let report = crate::hcargs::validate(
+        &tokens,
+        &crate::hcargs::Ctx {
+            attack_mode: body.attack_mode,
+        },
+    );
+    let effective_preview = crate::hcargs::effective_preview(body.attack_mode, &report.normalized);
+    Ok(Json(ArgValidateResponse {
+        ok: report.ok,
+        normalized: report.normalized,
+        effective_preview,
+        errors: report
+            .errors
+            .into_iter()
+            .map(|d| ArgDiagnostic {
+                index: d.index,
+                token: d.token,
+                reason: d.reason,
+            })
+            .collect(),
+    }))
 }
 
 /// POST /jobs/clear — remove all finished jobs (and, by cascade, their tasks)

@@ -1,0 +1,992 @@
+//! `hcargs` — pure, allowlist-first validation for the free-form hashcat
+//! argument channel (`JobConfig.extra_args`).
+//!
+//! `extra_args` is appended verbatim to the hashcat argv the runner assembles
+//! (`flamejob-runner::build_args`). hashcat is spawned argv-style with **no
+//! shell**, so there is no classic command-injection surface, but until now
+//! nothing validated the contents: any client holding `SubmitJobs` could pass
+//! options that override flamejob-managed flags (`--session`, `--outfile`,
+//! `--skip`/`--limit`) and break status parsing / result collection / keyspace
+//! handoff, or point hashcat at arbitrary agent files (`--outfile=…`,
+//! `--debug-file=…`, `--markov-hcstat2=…`). This is security-audit finding
+//! FJ-004.
+//!
+//! This module is both the fix and the groundwork for the planned "custom
+//! cracking method" UI: a single, shared, deterministic validator. It is
+//! **allowlist-first / fail-closed** — an option is accepted only if it is
+//! catalogued as a safe tuning/shaping flag *and* its value type-checks.
+//! Everything else — unknown, flamejob-managed, host-reaching, informational,
+//! a resource reference, or a bare positional — is rejected.
+//!
+//! Scope today is the *semi-custom* model: the structured dropdowns stay
+//! authoritative for the attack identity (`-m`/`-a`), the hash file and the
+//! wordlist/rule/mask resources; `extra_args` may only *add* vetted tuning
+//! flags on top. A full free-form command mode (parsing `-m`/`-a` and resolving
+//! typed resource names to ingested file ids) is deferred to the UI phase — see
+//! `claude/custom-cracking-args-design.md`.
+
+/// How flamejob treats a given hashcat option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// flamejob sets this itself; a user duplicate breaks run management
+    /// (status parsing, result collection, keyspace handoff).
+    Managed,
+    /// Reaches the agent host filesystem or defeats result capture.
+    Dangerous,
+    /// Meaningless inside a managed job run.
+    Informational,
+    /// Needs a real file; resources come from the structured pickers (by
+    /// ingested UUID), never from free text in semi-custom mode.
+    Resource,
+    /// Safe tuning / shaping flag — the only category that is accepted.
+    Tuning,
+}
+
+/// Whether an option consumes a value, and of what shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    /// A bare switch (takes no value).
+    Flag,
+    /// A signed integer.
+    Int,
+    /// A free string (custom-charset literal, device list, rule expression …).
+    Str,
+}
+
+/// One catalogued hashcat option. `long` is the canonical long name without the
+/// leading `--` (empty when the option is short-only); `short` is its single
+/// character alias, if any.
+#[derive(Debug, Clone, Copy)]
+struct OptSpec {
+    long: &'static str,
+    short: Option<char>,
+    value: ValueKind,
+    category: Category,
+}
+
+use Category::*;
+use ValueKind::*;
+
+/// The static option catalogue — the policy surface maintainers tune. Anything
+/// not present here is treated as unknown and rejected (allowlist).
+const TABLE: &[OptSpec] = &[
+    // ---- Managed: flamejob owns these; a user override corrupts the run ----
+    OptSpec {
+        long: "hash-type",
+        short: Some('m'),
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "attack-mode",
+        short: Some('a'),
+        value: Int,
+        category: Managed,
+    },
+    OptSpec {
+        long: "workload-profile",
+        short: Some('w'),
+        value: Int,
+        category: Managed,
+    },
+    OptSpec {
+        long: "session",
+        short: None,
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "potfile-path",
+        short: None,
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "outfile",
+        short: Some('o'),
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "outfile-format",
+        short: None,
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "restore-file-path",
+        short: None,
+        value: Str,
+        category: Managed,
+    },
+    OptSpec {
+        long: "restore",
+        short: None,
+        value: Flag,
+        category: Managed,
+    },
+    OptSpec {
+        long: "skip",
+        short: Some('s'),
+        value: Int,
+        category: Managed,
+    },
+    OptSpec {
+        long: "limit",
+        short: Some('l'),
+        value: Int,
+        category: Managed,
+    },
+    OptSpec {
+        long: "status",
+        short: None,
+        value: Flag,
+        category: Managed,
+    },
+    OptSpec {
+        long: "status-json",
+        short: None,
+        value: Flag,
+        category: Managed,
+    },
+    OptSpec {
+        long: "status-timer",
+        short: None,
+        value: Int,
+        category: Managed,
+    },
+    OptSpec {
+        long: "quiet",
+        short: None,
+        value: Flag,
+        category: Managed,
+    },
+    // ---- Dangerous: host-reaching file/dir options, or defeat result capture ----
+    OptSpec {
+        long: "debug-file",
+        short: None,
+        value: Str,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "induction-dir",
+        short: None,
+        value: Str,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "markov-hcstat2",
+        short: None,
+        value: Str,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "stdout",
+        short: None,
+        value: Flag,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "remove",
+        short: None,
+        value: Flag,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "remove-timer",
+        short: None,
+        value: Int,
+        category: Dangerous,
+    },
+    OptSpec {
+        long: "potfile-disable",
+        short: None,
+        value: Flag,
+        category: Dangerous,
+    },
+    // ---- Informational: no effect inside a managed job run ----
+    OptSpec {
+        long: "help",
+        short: Some('h'),
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "version",
+        short: Some('V'),
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "benchmark",
+        short: Some('b'),
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "speed-only",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "progress-only",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "show",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "left",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "identify",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "backend-info",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    OptSpec {
+        long: "keyspace",
+        short: None,
+        value: Flag,
+        category: Informational,
+    },
+    // ---- Resource: a real file; comes from the structured pickers only ----
+    OptSpec {
+        long: "rules-file",
+        short: Some('r'),
+        value: Str,
+        category: Resource,
+    },
+    // ---- Tuning / shaping: accepted (value type-checked) ----
+    OptSpec {
+        long: "optimized-kernel-enable",
+        short: Some('O'),
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "kernel-accel",
+        short: Some('n'),
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "kernel-loops",
+        short: Some('u'),
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "kernel-threads",
+        short: Some('T'),
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "slow-candidates",
+        short: Some('S'),
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "backend-devices",
+        short: Some('d'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "spin-damp",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "hwmon-temp-abort",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "hwmon-disable",
+        short: None,
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "increment",
+        short: Some('i'),
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "increment-min",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "increment-max",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "custom-charset1",
+        short: Some('1'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "custom-charset2",
+        short: Some('2'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "custom-charset3",
+        short: Some('3'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "custom-charset4",
+        short: Some('4'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "rule-left",
+        short: Some('j'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "rule-right",
+        short: Some('k'),
+        value: Str,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "generate-rules",
+        short: Some('g'),
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "generate-rules-func-min",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "generate-rules-func-max",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "generate-rules-seed",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "markov-threshold",
+        short: Some('t'),
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "markov-classic",
+        short: None,
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "markov-disable",
+        short: None,
+        value: Flag,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "runtime",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "segment-size",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "bitmap-min",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "bitmap-max",
+        short: None,
+        value: Int,
+        category: Tuning,
+    },
+    OptSpec {
+        long: "loopback",
+        short: None,
+        value: Flag,
+        category: Tuning,
+    },
+];
+
+fn lookup_long(name: &str) -> Option<&'static OptSpec> {
+    TABLE.iter().find(|o| o.long == name)
+}
+
+fn lookup_short(c: char) -> Option<&'static OptSpec> {
+    TABLE.iter().find(|o| o.short == Some(c))
+}
+
+/// The canonical display form of an option (prefers the long name).
+fn canonical(spec: &OptSpec) -> String {
+    if spec.long.is_empty() {
+        format!("-{}", spec.short.unwrap_or('?'))
+    } else {
+        format!("--{}", spec.long)
+    }
+}
+
+/// The context the structured part of the submit form supplies, so custom flags
+/// can be cross-checked against the chosen attack. (Semi-custom mode: the
+/// dropdowns are authoritative.)
+#[derive(Debug, Clone, Copy)]
+pub struct Ctx {
+    /// hashcat attack mode as chosen in the dropdown (`-a`): 0 wordlist,
+    /// 1 combinator, 3 mask, 6/7 hybrid.
+    pub attack_mode: i16,
+}
+
+/// One rejected token, with enough context to point the operator at it.
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    /// Index of the offending token within the input slice.
+    pub index: usize,
+    /// The token as supplied.
+    pub token: String,
+    /// Why it was rejected, in plain language.
+    pub reason: String,
+}
+
+/// The outcome of validating a token list.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// True iff every token was accepted.
+    pub ok: bool,
+    /// The accepted tokens, echoed verbatim (empty when `ok` is false).
+    pub normalized: Vec<String>,
+    /// One entry per rejected token.
+    pub errors: Vec<Diagnostic>,
+}
+
+impl Report {
+    /// A single human-readable line summarising the rejections, for an API
+    /// error body.
+    pub fn error_summary(&self) -> String {
+        if self.errors.is_empty() {
+            return "invalid custom arguments".to_string();
+        }
+        let joined = self
+            .errors
+            .iter()
+            .map(|d| format!("`{}`: {}", d.token, d.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("custom hashcat arguments rejected — {joined}")
+    }
+}
+
+fn diag(index: usize, token: &str, reason: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        index,
+        token: token.to_string(),
+        reason: reason.into(),
+    }
+}
+
+/// Cross-check an accepted tuning option against the structured attack mode.
+/// Returns a rejection reason when the option can't apply to this attack.
+fn cross_check(spec: &OptSpec, ctx: &Ctx) -> Option<String> {
+    let name = canonical(spec);
+    let is_increment = matches!(spec.long, "increment" | "increment-min" | "increment-max");
+    let is_charset = spec.long.starts_with("custom-charset");
+    if (is_increment || is_charset) && ctx.attack_mode != 3 {
+        return Some(format!(
+            "{name} applies only to mask attacks (-a 3); this job uses -a {}",
+            ctx.attack_mode
+        ));
+    }
+    let is_rule_lr = matches!(spec.long, "rule-left" | "rule-right");
+    if is_rule_lr && ctx.attack_mode != 1 {
+        return Some(format!(
+            "{name} applies only to combinator attacks (-a 1); this job uses -a {}",
+            ctx.attack_mode
+        ));
+    }
+    None
+}
+
+/// Validate a pre-tokenised argument list (e.g. `JobConfig.extra_args`) in
+/// semi-custom mode against `ctx`. Pure and deterministic.
+pub fn validate(tokens: &[String], ctx: &Ctx) -> Report {
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut normalized: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let idx = i;
+        let tok = tokens[idx].clone();
+        i += 1;
+
+        if tok.is_empty() {
+            errors.push(diag(idx, &tok, "empty argument"));
+            continue;
+        }
+        if !tok.starts_with('-') {
+            errors.push(diag(
+                idx,
+                &tok,
+                "stray value — wordlists, rules and masks come from the structured fields, not custom args",
+            ));
+            continue;
+        }
+
+        // Resolve the option spec plus any inline/attached value.
+        let (spec_opt, name_disp, inline_val): (Option<&OptSpec>, String, Option<String>) =
+            if let Some(rest) = tok.strip_prefix("--") {
+                if rest.is_empty() {
+                    errors.push(diag(idx, &tok, "`--` is not a valid option"));
+                    continue;
+                }
+                match rest.split_once('=') {
+                    Some((n, v)) => (lookup_long(n), format!("--{n}"), Some(v.to_string())),
+                    None => (lookup_long(rest), format!("--{rest}"), None),
+                }
+            } else {
+                // Single-dash token: first char is the short option, any
+                // remainder is an attached value (e.g. `-1?l?d`).
+                let mut chars = tok[1..].chars();
+                let c = match chars.next() {
+                    Some(c) => c,
+                    None => {
+                        errors.push(diag(idx, &tok, "`-` is not a valid option"));
+                        continue;
+                    }
+                };
+                let attached: String = chars.collect();
+                let val = if attached.is_empty() {
+                    None
+                } else {
+                    Some(attached)
+                };
+                (lookup_short(c), format!("-{c}"), val)
+            };
+
+        let spec = match spec_opt {
+            Some(s) => s,
+            None => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("unknown or unsupported option {name_disp}"),
+                ));
+                continue;
+            }
+        };
+
+        match spec.category {
+            Managed => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("{name_disp} is set by flamejob and can't be overridden here"),
+                ));
+                continue;
+            }
+            Dangerous => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("{name_disp} is not allowed — it can read or write files on the agent, or defeat result capture"),
+                ));
+                continue;
+            }
+            Informational => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("{name_disp} has no effect inside a job run"),
+                ));
+                continue;
+            }
+            Resource => {
+                errors.push(diag(
+                    idx,
+                    &tok,
+                    format!("{name_disp}: wordlists, rules and masks come from the structured pickers, not custom args"),
+                ));
+                continue;
+            }
+            Tuning => {}
+        }
+
+        // Value handling for an accepted (Tuning) option. `separate_value`
+        // holds a value that arrived as its own token, so it can be echoed back
+        // into `normalized`; an inline/attached value is already part of `tok`.
+        let mut separate_value: Option<String> = None;
+        match spec.value {
+            Flag => {
+                if inline_val.is_some() {
+                    errors.push(diag(idx, &tok, format!("{name_disp} takes no value")));
+                    continue;
+                }
+            }
+            Int | Str => {
+                let (value, was_separate) = if let Some(v) = inline_val {
+                    (v, false)
+                } else if i < tokens.len() {
+                    let v = tokens[i].clone();
+                    i += 1;
+                    (v, true)
+                } else {
+                    errors.push(diag(idx, &tok, format!("{name_disp} expects a value")));
+                    continue;
+                };
+                if value.is_empty() {
+                    errors.push(diag(
+                        idx,
+                        &tok,
+                        format!("{name_disp} expects a non-empty value"),
+                    ));
+                    continue;
+                }
+                if spec.value == Int && value.parse::<i64>().is_err() {
+                    errors.push(diag(
+                        idx,
+                        &tok,
+                        format!("{name_disp} expects an integer, got `{value}`"),
+                    ));
+                    continue;
+                }
+                if was_separate {
+                    separate_value = Some(value);
+                }
+            }
+        }
+
+        if let Some(reason) = cross_check(spec, ctx) {
+            errors.push(diag(idx, &tok, reason));
+            continue;
+        }
+
+        // Accept: echo the tokens verbatim into the normalized list.
+        normalized.push(tok);
+        if let Some(v) = separate_value {
+            normalized.push(v);
+        }
+    }
+
+    Report {
+        ok: errors.is_empty(),
+        normalized: if errors.is_empty() {
+            normalized
+        } else {
+            Vec::new()
+        },
+        errors,
+    }
+}
+
+/// Split a raw custom-args string into argv tokens, shell-free. Honours single
+/// and double quotes and backslash escapes, but performs **no** shell expansion:
+/// no command substitution, globbing, variable expansion, or operators. A bare
+/// shell operator (`;`, `|`, `&`, `$(...)`, backtick, redirection) is not
+/// interpreted — it becomes part of a token, which `validate` then rejects as
+/// unknown or as a stray positional. Never fails: an unterminated quote simply
+/// runs to the end of the input.
+pub fn tokenize(raw: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            '\'' => {
+                has_token = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                has_token = true;
+                while let Some(q) = chars.next() {
+                    if q == '"' {
+                        break;
+                    }
+                    if q == '\\' {
+                        if let Some(&next) = chars.peek() {
+                            if next == '"' || next == '\\' {
+                                cur.push(next);
+                                chars.next();
+                                continue;
+                            }
+                        }
+                    }
+                    cur.push(q);
+                }
+            }
+            '\\' => {
+                has_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            other => {
+                has_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Build a representative full argv for display — the flamejob-managed core
+/// (identity, session, result capture; placeholders stand in for server-chosen
+/// paths) followed by the accepted custom flags. Mirrors the shape assembled by
+/// `flamejob-runner::build_args`; for preview only.
+pub fn effective_preview(attack_mode: i16, extra: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        "hashcat".into(),
+        "-m".into(),
+        "<hash-type>".into(),
+        "-a".into(),
+        attack_mode.to_string(),
+        "<hash-file>".into(),
+        "<wordlist|mask>".into(),
+        "--session=<id>".into(),
+        "--status".into(),
+        "--status-json".into(),
+        "--potfile-path=<managed>".into(),
+        "--outfile=<managed>".into(),
+        "--quiet".into(),
+    ];
+    v.extend(extra.iter().cloned());
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    const MASK: Ctx = Ctx { attack_mode: 3 };
+    const WORDLIST: Ctx = Ctx { attack_mode: 0 };
+    const COMBINATOR: Ctx = Ctx { attack_mode: 1 };
+
+    #[test]
+    fn empty_is_ok() {
+        let r = validate(&[], &WORDLIST);
+        assert!(r.ok);
+        assert!(r.normalized.is_empty());
+    }
+
+    #[test]
+    fn accepts_safe_tuning_flags() {
+        let r = validate(
+            &toks(&["-O", "--kernel-accel", "2", "--kernel-loops", "128"]),
+            &WORDLIST,
+        );
+        assert!(r.ok, "errors: {:?}", r.errors);
+        assert_eq!(
+            r.normalized,
+            toks(&["-O", "--kernel-accel", "2", "--kernel-loops", "128"])
+        );
+    }
+
+    #[test]
+    fn accepts_inline_and_attached_values() {
+        let r = validate(&toks(&["--kernel-accel=4", "-d1"]), &WORDLIST);
+        assert!(r.ok, "errors: {:?}", r.errors);
+        assert_eq!(r.normalized, toks(&["--kernel-accel=4", "-d1"]));
+    }
+
+    #[test]
+    fn rejects_outfile_redirect() {
+        let r = validate(&toks(&["--outfile=/etc/cron.d/x"]), &WORDLIST);
+        assert!(!r.ok);
+        assert_eq!(r.errors.len(), 1);
+        assert!(r.errors[0].reason.contains("set by flamejob"));
+    }
+
+    #[test]
+    fn rejects_dangerous_debug_file() {
+        let r = validate(
+            &toks(&["--debug-file", "/home/agent/.ssh/authorized_keys"]),
+            &WORDLIST,
+        );
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("agent"));
+    }
+
+    #[test]
+    fn rejects_managed_session() {
+        let r = validate(&toks(&["--session", "pwn"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("flamejob"));
+    }
+
+    #[test]
+    fn rejects_informational() {
+        let r = validate(&toks(&["--benchmark"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("no effect"));
+    }
+
+    #[test]
+    fn rejects_resource_rules_in_text() {
+        let r = validate(&toks(&["-r", "best64.rule"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("structured pickers"));
+    }
+
+    #[test]
+    fn rejects_bare_shell_like_input() {
+        // The classic abuse string: no shell is involved, but every token is
+        // rejected (positional / resource / positional).
+        let r = validate(&toks(&["rm", "-rf", "/"]), &WORDLIST);
+        assert!(!r.ok);
+        assert_eq!(r.errors.len(), 3);
+    }
+
+    #[test]
+    fn rejects_unknown_option() {
+        let r = validate(&toks(&["--frobnicate"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("unknown"));
+    }
+
+    #[test]
+    fn rejects_non_integer_value() {
+        let r = validate(&toks(&["--kernel-accel", "lots"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("integer"));
+    }
+
+    #[test]
+    fn rejects_flag_with_value() {
+        let r = validate(&toks(&["-O5"]), &WORDLIST);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("takes no value"));
+    }
+
+    #[test]
+    fn rejects_value_at_end_of_input() {
+        let r = validate(&toks(&["--increment-max"]), &MASK);
+        assert!(!r.ok);
+        assert!(r.errors[0].reason.contains("expects a value"));
+    }
+
+    #[test]
+    fn increment_requires_mask_attack() {
+        let bad = validate(&toks(&["--increment-max", "8"]), &WORDLIST);
+        assert!(!bad.ok);
+        assert!(bad.errors[0].reason.contains("mask"));
+        let good = validate(&toks(&["--increment", "--increment-max", "8"]), &MASK);
+        assert!(good.ok, "errors: {:?}", good.errors);
+    }
+
+    #[test]
+    fn rule_left_right_requires_combinator() {
+        let bad = validate(&toks(&["-j", "c"]), &WORDLIST);
+        assert!(!bad.ok);
+        let good = validate(&toks(&["-j", "c", "-k", "u"]), &COMBINATOR);
+        assert!(good.ok, "errors: {:?}", good.errors);
+    }
+
+    #[test]
+    fn custom_charset_requires_mask_and_is_accepted() {
+        let good = validate(&toks(&["-1", "?l?d", "--increment"]), &MASK);
+        assert!(good.ok, "errors: {:?}", good.errors);
+        assert_eq!(good.normalized, toks(&["-1", "?l?d", "--increment"]));
+    }
+
+    #[test]
+    fn error_summary_is_readable() {
+        let r = validate(&toks(&["--session", "x"]), &WORDLIST);
+        let s = r.error_summary();
+        assert!(s.starts_with("custom hashcat arguments rejected"));
+        assert!(s.contains("--session") || s.contains("session"));
+    }
+
+    #[test]
+    fn tokenize_splits_on_whitespace() {
+        assert_eq!(
+            tokenize("-O  --kernel-accel   2"),
+            toks(&["-O", "--kernel-accel", "2"])
+        );
+        assert!(tokenize("   ").is_empty());
+        assert!(tokenize("").is_empty());
+    }
+
+    #[test]
+    fn tokenize_honours_quotes_and_escapes() {
+        assert_eq!(tokenize("-1 '?l ?d'"), toks(&["-1", "?l ?d"]));
+        assert_eq!(tokenize("-1 \"?l ?d\""), toks(&["-1", "?l ?d"]));
+        assert_eq!(tokenize(r"-1 a\ b"), toks(&["-1", "a b"]));
+    }
+
+    #[test]
+    fn tokenize_does_not_interpret_shell_operators() {
+        // No shell: operators are literal and then rejected by `validate`.
+        let t = tokenize("-O; rm -rf /");
+        let r = validate(&t, &WORDLIST);
+        assert!(!r.ok);
+    }
+
+    #[test]
+    fn effective_preview_shows_core_then_flags() {
+        let p = effective_preview(0, &toks(&["-O"]));
+        assert_eq!(p[0], "hashcat");
+        assert!(p.contains(&"--quiet".to_string()));
+        assert_eq!(p.last().unwrap(), "-O");
+    }
+}

@@ -4,6 +4,34 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Groundwork for the "custom cracking method" submit option: a single, shared,
+allowlist-first validator for the free-form hashcat argument channel, wired in
+as the authoritative submit-time check and exposed as a live-validation endpoint
+for the UI. This is semi-custom mode — the structured dropdowns stay
+authoritative for the attack identity and resources; custom text may only add
+vetted tuning flags. See `claude/custom-cracking-args-design.md`.
+
+### Added
+- **`POST /jobs/args/validate`** (gated on `SubmitJobs`, no side effects):
+  live-validates a free-form hashcat argument string and returns per-token
+  diagnostics plus a preview of the effective command, for the submit form's
+  custom-args field. Backed by the new pure `hcargs` validator (option
+  catalogue + shell-free tokenizer + value/type and attack-mode cross-checks),
+  which is unit-tested including abuse cases.
+
+### Security
+- **FJ-004 — argument injection into hashcat via `JobConfig.extra_args`.** The
+  free-form `extra_args` channel is now validated on **every** job submission
+  (UI or raw API) by the shared `hcargs` allowlist before it is stored, closing
+  the gap where a `SubmitJobs` client could override flamejob-managed flags
+  (`--session`, `--outfile`, `--skip`/`--limit`) — breaking status parsing,
+  result collection, or keyspace handoff — or point hashcat at arbitrary agent
+  files (`--outfile=…`, `--debug-file=…`, `--markov-hcstat2=…`). Unknown,
+  managed, host-reaching, informational, and resource options, and bare
+  positionals, are all rejected with a clear per-token reason.
+
 ## [2.4.0] - 2026-11-30
 
 Cloud GPU bursting. flamejob can now grow and shrink its fleet on public-cloud

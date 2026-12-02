@@ -49,6 +49,41 @@ pub struct JobCreate {
     pub config: JobConfig,
 }
 
+/// Request to live-validate a free-form hashcat argument string before a job is
+/// submitted (semi-custom mode). The validator has no side effects; the
+/// authoritative check runs again at submit time in `create_job`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ArgValidateRequest {
+    /// The raw text from the custom-args field, exactly as typed.
+    pub raw: String,
+    /// The attack mode chosen in the dropdown (`-a`), used to cross-check flags
+    /// (e.g. increment/charset options require a mask attack).
+    pub attack_mode: i16,
+}
+
+/// One rejected token in an argument-validation response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ArgDiagnostic {
+    /// Position of the offending token within the parsed argument list.
+    pub index: usize,
+    /// The token as supplied.
+    pub token: String,
+    /// Why it was rejected, in plain language.
+    pub reason: String,
+}
+
+/// Result of validating a custom hashcat argument string. `ok` is the verdict;
+/// `normalized` is the accepted token list (empty when not ok);
+/// `effective_preview` is a representative full argv the runner would assemble
+/// (flamejob-managed core + the accepted flags), for display in the UI.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ArgValidateResponse {
+    pub ok: bool,
+    pub normalized: Vec<String>,
+    pub effective_preview: Vec<String>,
+    pub errors: Vec<ArgDiagnostic>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobView {
     pub id: Uuid,
@@ -571,6 +606,9 @@ impl Event {
         MeResponse,
         JobConfig,
         JobCreate,
+        ArgValidateRequest,
+        ArgDiagnostic,
+        ArgValidateResponse,
         JobView,
         JobHistoryView,
         TaskView,
