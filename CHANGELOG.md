@@ -4,7 +4,11 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.5.0] - 2026-12-02
+
+A security-hardening and feature release: it closes the FJ-004 hashcat argument
+injection on the job-submit path and, on the same validator, adds the "custom
+cracking method" submit option in two modes.
 
 The "custom cracking method" submit option: compose a job's hashcat arguments
 beyond the dropdowns, two ways. **Semi-custom** keeps the structured dropdowns
