@@ -1564,23 +1564,52 @@ const HASH_MODES = [
   [13100,"Kerberos TGS-REP"],[18200,"Kerberos AS-REP"],[22000,"WPA-PBKDF2 (PMKID/EAPOL)"],
 ];
 let SUBMIT_FILE = {name:null, text:null};
+let ARG_TIMER=null, ARG_OK=true, ARG_LAST=null;
 function renderSubmit(){
   const b=document.getElementById("submitBody");
   if(b.dataset.built) return; // build once; avoid clobbering a partly-filled form each tick
   b.dataset.built="1";
   const modeOpts = HASH_MODES.map(([m,n])=>`<option value="${m}">${m} — ${n}</option>`).join("")+`<option value="other">Other…</option>`;
   b.innerHTML = `
+    <style>
+      .argmode,.am-hint,.argcheck{grid-column:1 / -1}
+      .argmode{display:flex;gap:6px;margin:0 0 4px}
+      .am-tab{flex:1;padding:7px 8px;border:1px solid var(--line,#2a2f3a);background:transparent;color:var(--fg,#cfd6e4);border-radius:8px;cursor:pointer;font-size:12px}
+      .am-tab.on{border-color:var(--acc,#4ea1ff);background:rgba(78,161,255,.12);color:var(--acc,#4ea1ff);font-weight:600}
+      .am-hint{font-size:11px;opacity:.7;margin:-4px 0 8px}
+      textarea.mono{width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize:vertical;min-height:44px}
+      .argcheck{margin-top:8px}
+      .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+      .chip{font-size:11px;padding:3px 8px;border-radius:20px}
+      .chip.ok{background:rgba(60,200,120,.15);color:#3ac879}
+      .chip.err{background:rgba(230,80,80,.16);color:#ff6b6b}
+      .argprev{font-size:11px;opacity:.85;white-space:pre-wrap;word-break:break-all;padding:6px 8px;border:1px solid var(--line,#2a2f3a);border-radius:8px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .derived{font-size:11px;opacity:.9;margin-top:6px}
+      .derived b{opacity:.7;font-weight:500}
+      body.argfocus .panel:not(#submitPanel){filter:blur(2px);opacity:.45;transition:filter .2s ease,opacity .2s ease}
+      #submitPanel{transition:box-shadow .2s ease,border-color .2s ease}
+      body.argfocus #submitPanel{box-shadow:0 12px 44px rgba(0,0,0,.45);border-color:var(--acc,#4ea1ff)}
+    </style>
     <div class="submit-layout">
       <div class="drop" id="drop">Drop a hash file here, or click to choose<input type="file" id="hashFile" style="display:none"></div>
       <div class="submit-fields">
         <div class="submit-grid">
+          <div class="argmode" id="argMode">
+            <button type="button" class="am-tab on" data-m="structured">Structured</button>
+            <button type="button" class="am-tab" data-m="semi_custom">Semi-custom</button>
+            <button type="button" class="am-tab" data-m="full_custom">Full custom</button>
+          </div>
+          <div class="am-hint" id="argHint"></div>
           <div class="fld wide"><label>Job name</label><input id="jobName" placeholder="(auto from filename)"></div>
           <div class="fld"><label>Hash mode (-m)</label><select id="hashMode">${modeOpts}</select></div>
           <div class="fld" id="modeOtherFld" style="display:none"><label>Custom -m</label><input id="hashModeOther" type="number" min="0" placeholder="e.g. 22100"></div>
-          <div class="fld"><label>Attack</label><select id="attack"><option value="mask">Mask / brute-force (-a 3)</option><option value="wordlist">Wordlist (-a 0)</option></select></div>
+          <div class="fld" id="attackFld"><label>Attack</label><select id="attack"><option value="mask">Mask / brute-force (-a 3)</option><option value="wordlist">Wordlist (-a 0)</option></select></div>
           <div class="fld wide" id="maskFld"><label>Mask</label><input id="mask" value="?a?a?a?a?a?a" placeholder="?a?a?a?a"></div>
           <div class="fld" id="wordlistFld" style="display:none"><label>Wordlist</label><select id="wordlist"></select></div>
           <div class="fld" id="ruleFld" style="display:none"><label>Rule (optional)</label><select id="rule"><option value="">(none)</option></select></div>
+          <div class="fld wide" id="semiFld" style="display:none"><label>Extra tuning flags</label><textarea id="customArgs" class="mono" rows="2" placeholder="-O -w 3 --increment-max 8"></textarea></div>
+          <div class="fld wide" id="fullFld" style="display:none"><label>Full hashcat command</label><textarea id="fullCommand" class="mono" rows="2" placeholder="-m 1000 -a 0 rockyou.txt -r best64.rule -O"></textarea></div>
+          <div class="argcheck" id="argCheck" style="display:none"><div class="chips" id="argChips"></div><div class="argprev" id="argPrev"></div><div class="derived" id="argDerived"></div></div>
         </div>
         <button class="go submit-square" id="submitJobBtn"><span class="sq-arrow">▶</span><span>Submit to agents</span></button>
       </div>
@@ -1597,9 +1626,61 @@ function renderSubmit(){
     document.getElementById("maskFld").style.display=w?"none":"flex";
     document.getElementById("wordlistFld").style.display=w?"flex":"none";
     document.getElementById("ruleFld").style.display=w?"flex":"none";
-    if(w) loadFileOptions(); };
+    if(w) loadFileOptions(); if(curArgMode()!=="full_custom") runArgValidate(); };
   document.getElementById("submitJobBtn").onclick=submitJob;
+  document.querySelectorAll("#argMode .am-tab").forEach(t=>t.onclick=()=>applyArgMode(t.dataset.m));
+  ["customArgs","fullCommand"].forEach(id=>{ const el=document.getElementById(id);
+    el.oninput=debounceArgValidate;
+    el.onfocus=()=>document.body.classList.add("argfocus");
+    el.onblur=()=>document.body.classList.remove("argfocus"); });
+  applyArgMode("structured");
 }
+// ---- custom-args modes (structured / semi-custom / full-custom) ----
+function curArgMode(){ const on=document.querySelector("#argMode .am-tab.on"); return on?on.dataset.m:"structured"; }
+function argAttackMode(){ return document.getElementById("attack").value==="wordlist"?0:3; }
+function showFld(id,on){ const e=document.getElementById(id); if(e) e.style.display=on?"flex":"none"; }
+function applyArgMode(m){
+  document.querySelectorAll("#argMode .am-tab").forEach(t=>t.classList.toggle("on",t.dataset.m===m));
+  const full=m==="full_custom", semi=m==="semi_custom";
+  const w=document.getElementById("attack").value==="wordlist";
+  showFld("attackFld",!full);
+  showFld("maskFld",!full&&!w); showFld("wordlistFld",!full&&w); showFld("ruleFld",!full&&w);
+  showFld("semiFld",semi); showFld("fullFld",full);
+  document.getElementById("argCheck").style.display=(semi||full)?"block":"none";
+  document.getElementById("argHint").textContent = full
+    ? "Type the whole hashcat command; -m/-a and resources are read from it (resources must be ingested files)."
+    : semi ? "Structured fields stay in control; add only extra tuning flags here." : "";
+  if(semi||full) runArgValidate(); else { ARG_OK=true; ARG_LAST=null; setSubmitEnabled(); }
+}
+function debounceArgValidate(){ clearTimeout(ARG_TIMER); ARG_TIMER=setTimeout(runArgValidate,300); }
+async function runArgValidate(){
+  const mode=curArgMode();
+  if(mode==="structured"){ ARG_OK=true; ARG_LAST=null; setSubmitEnabled(); return; }
+  const raw = mode==="full_custom" ? document.getElementById("fullCommand").value : document.getElementById("customArgs").value;
+  try{
+    const r=await api("/jobs/args/validate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({raw,attack_mode:argAttackMode(),mode})});
+    ARG_LAST=r; ARG_OK=!!r.ok; renderArgCheck(r,mode);
+  }catch(err){ ARG_LAST=null; ARG_OK=false;
+    document.getElementById("argChips").innerHTML='<span class="chip err">validation unavailable</span>';
+    document.getElementById("argPrev").textContent=""; document.getElementById("argDerived").textContent=""; }
+  setSubmitEnabled();
+}
+function renderArgCheck(r,mode){
+  const chips=document.getElementById("argChips");
+  if(r.ok) chips.innerHTML='<span class="chip ok">✓ valid</span>';
+  else chips.innerHTML = (r.errors||[]).map(e=>`<span class="chip err" title="${esc(e.reason)}">${esc(e.token)}</span>`).join("") || '<span class="chip err">invalid</span>';
+  document.getElementById("argPrev").textContent=(r.effective_preview||[]).join(" ");
+  const d=document.getElementById("argDerived");
+  if(mode==="full_custom" && r.derived){
+    const dd=r.derived, parts=[`<b>-a</b> ${dd.attack_mode}`];
+    if(dd.hash_type!=null) parts.push(`<b>-m</b> ${dd.hash_type}`);
+    if(dd.wordlist) parts.push(`<b>wordlist</b> ${esc(dd.wordlist.raw)} (${esc(dd.wordlist.status)})`);
+    (dd.rules||[]).forEach(rr=>parts.push(`<b>rule</b> ${esc(rr.raw)} (${esc(rr.status)})`));
+    if(dd.mask) parts.push(`<b>mask</b> ${esc(dd.mask)}`);
+    d.innerHTML="Derived: "+parts.join(" · ");
+  } else d.textContent="";
+}
+function setSubmitEnabled(){ const b=document.getElementById("submitJobBtn"); if(b) b.disabled=!ARG_OK; }
 // Guess the hashcat mode from a sample hash line, so a dropped file pre-selects
 // a mode instead of failing later with a generic error.
 function detectHashMode(line){
@@ -1935,16 +2016,35 @@ async function submitJob(){
   if(mode==="other") mode=document.getElementById("hashModeOther").value;
   mode=parseInt(mode,10); if(Number.isNaN(mode)){ out.textContent="Pick a hash mode."; return; }
   const name=document.getElementById("jobName").value.trim() || SUBMIT_FILE.name || "web-job";
-  const attack=document.getElementById("attack").value;
-  let attack_mode, config={rule_file_ids:[], extra_args:[]};
-  if(attack==="wordlist"){
-    const wid=document.getElementById("wordlist").value;
-    if(!wid){ out.textContent="Pick a wordlist (or upload one via the API/CLI)."; return; }
-    attack_mode=0; config.wordlist_file_id=wid;
-    const rid=document.getElementById("rule").value; if(rid) config.rule_file_ids=[rid];
+  const amode=curArgMode();
+  let attack_mode, config;
+  if(amode==="full_custom"){
+    const cmd=document.getElementById("fullCommand").value.trim();
+    if(!cmd){ out.textContent="Enter a full hashcat command."; return; }
+    if(ARG_LAST && !ARG_LAST.ok){ out.textContent="Fix the command errors first."; return; }
+    // The server re-parses the command and derives attack mode + resources; the
+    // attack_mode sent here is a placeholder it overrides. Prefer the command's
+    // -m for the hashlist type so the server's -m/hashlist match check passes.
+    attack_mode=0;
+    config={rule_file_ids:[], extra_args:[], arg_mode:"full_custom", custom_raw:cmd};
+    if(ARG_LAST && ARG_LAST.derived && ARG_LAST.derived.hash_type!=null) mode=ARG_LAST.derived.hash_type;
   } else {
-    const mask=document.getElementById("mask").value.trim(); if(!mask){ out.textContent="Enter a mask."; return; }
-    attack_mode=3; config.mask=mask;
+    const attack=document.getElementById("attack").value;
+    config={rule_file_ids:[], extra_args:[]};
+    if(attack==="wordlist"){
+      const wid=document.getElementById("wordlist").value;
+      if(!wid){ out.textContent="Pick a wordlist (or upload one via the API/CLI)."; return; }
+      attack_mode=0; config.wordlist_file_id=wid;
+      const rid=document.getElementById("rule").value; if(rid) config.rule_file_ids=[rid];
+    } else {
+      const mask=document.getElementById("mask").value.trim(); if(!mask){ out.textContent="Enter a mask."; return; }
+      attack_mode=3; config.mask=mask;
+    }
+    if(amode==="semi_custom"){
+      if(ARG_LAST && !ARG_LAST.ok){ out.textContent="Fix the custom-flag errors first."; return; }
+      config.extra_args=(ARG_LAST && ARG_LAST.normalized) ? ARG_LAST.normalized : [];
+      config.arg_mode="semi_custom"; config.custom_raw=document.getElementById("customArgs").value;
+    }
   }
   const btn=document.getElementById("submitJobBtn"); btn.disabled=true; btn.textContent="Submitting…";
   out.title="";

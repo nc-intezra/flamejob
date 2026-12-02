@@ -433,25 +433,90 @@ async fn create_job(
     Json(body): Json<JobCreate>,
 ) -> Result<(StatusCode, Json<JobView>), AppError> {
     auth.require(Capability::SubmitJobs)?;
-    // Validate the free-form hashcat argument channel before it is ever stored.
-    // `config.extra_args` is appended verbatim to the hashcat argv on the runner
-    // (flamejob-runner::build_args); unchecked, a SubmitJobs client could
+    // Resolve the job's argument config authoritatively on the server. The
+    // free-form hashcat channel is appended verbatim to the hashcat argv on the
+    // runner (flamejob-runner::build_args); unchecked, a SubmitJobs client could
     // override flamejob-managed flags or point hashcat at arbitrary agent files
-    // (security-audit finding FJ-004). The allowlist validator runs on EVERY
-    // submission — UI or raw API — so this is the authoritative trust boundary.
-    let report = crate::hcargs::validate(
-        &body.config.extra_args,
-        &crate::hcargs::Ctx {
-            attack_mode: body.attack_mode,
-        },
-    );
-    if !report.ok {
-        return Err(AppError::BadRequest(report.error_summary()));
-    }
+    // (security-audit finding FJ-004), so this runs on EVERY submission — UI or
+    // raw API — as the authoritative trust boundary.
+    //
+    // In full-custom mode the typed command (`custom_raw`) is the source of
+    // truth: it is parsed here, its resource NAMES resolved to ingested file
+    // ids, and `-m` checked against the selected hashlist — the client-sent
+    // structured fields and `attack_mode` are ignored. In structured /
+    // semi-custom mode the structured fields stand and `extra_args` is
+    // allowlist-validated.
+    let (effective_attack_mode, config) = match body.config.arg_mode {
+        ArgMode::FullCustom => {
+            let raw = body
+                .config
+                .custom_raw
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::BadRequest("full-custom mode requires a command in custom_raw".into())
+                })?;
+            let tokens = crate::hcargs::tokenize(&raw);
+            let parsed = crate::hcargs::parse_full(&tokens);
+            if !parsed.ok {
+                return Err(AppError::BadRequest(parsed.error_summary()));
+            }
+            let attack_mode = parsed
+                .attack_mode
+                .ok_or_else(|| AppError::BadRequest("missing attack mode".into()))?;
+            if let Some(ht) = parsed.hash_type {
+                let hlt: Option<i32> =
+                    sqlx::query_scalar("SELECT hash_type FROM hashlists WHERE id = $1")
+                        .bind(body.hashlist_id)
+                        .fetch_optional(&state.db)
+                        .await?;
+                match hlt {
+                    None => return Err(AppError::BadRequest("hashlist not found".into())),
+                    Some(hlt) if hlt != ht => {
+                        return Err(AppError::BadRequest(format!(
+                            "-m {ht} doesn't match the selected hashlist's hash type ({hlt})"
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+            let wordlist_file_id = match &parsed.wordlist {
+                Some(r) => Some(resolve_one(&state.db, r, "wordlist").await?),
+                None => None,
+            };
+            let mut rule_file_ids = Vec::new();
+            for r in &parsed.rules {
+                rule_file_ids.push(resolve_one(&state.db, r, "rule").await?);
+            }
+            let cfg = JobConfig {
+                wordlist_file_id,
+                rule_file_ids,
+                mask: parsed.mask,
+                extra_args: parsed.extra_args,
+                custom_raw: Some(raw),
+                arg_mode: ArgMode::FullCustom,
+            };
+            let json =
+                serde_json::to_value(&cfg).map_err(|e| AppError::BadRequest(e.to_string()))?;
+            (attack_mode, json)
+        }
+        _ => {
+            let report = crate::hcargs::validate(
+                &body.config.extra_args,
+                &crate::hcargs::Ctx {
+                    attack_mode: body.attack_mode,
+                },
+            );
+            if !report.ok {
+                return Err(AppError::BadRequest(report.error_summary()));
+            }
+            let json = serde_json::to_value(&body.config)
+                .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            (body.attack_mode, json)
+        }
+    };
     let id = Uuid::new_v4();
     let priority = body.priority.unwrap_or(100);
-    let config =
-        serde_json::to_value(&body.config).map_err(|e| AppError::BadRequest(e.to_string()))?;
     // Server-derived pool eligibility (v2.0): from the owner's verified cached
     // group SIDs, never a client field. Rejects a directory user with no granted
     // pool once pools exist; unrestricted for local users / no-pools deployments.
@@ -488,7 +553,7 @@ async fn create_job(
     .bind(&body.name)
     .bind(auth.id)
     .bind(body.hashlist_id)
-    .bind(body.attack_mode)
+    .bind(effective_attack_mode)
     .bind(config)
     .bind(priority)
     .bind(&owner_group_sid)
@@ -525,10 +590,98 @@ async fn create_job(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// POST /jobs/args/validate — live-validate a free-form hashcat argument string
-/// (the "custom cracking method" field) in semi-custom mode, returning per-token
-/// diagnostics and a preview of the effective command. Side-effect free; the
-/// authoritative check runs again in `create_job`. Gated on `SubmitJobs`.
+/// Outcome of resolving a typed resource reference to an ingested file.
+enum ResolveOutcome {
+    Resolved(Uuid),
+    Ambiguous,
+    NotFound,
+    WrongKind,
+}
+
+/// Resolve a full-custom resource reference (a name, or an `@kind:<id>`
+/// reference) to an ingested file id of the expected `kind` ("wordlist" /
+/// "rule"). Names are not unique, so a name matching several files is
+/// `Ambiguous` — the caller must disambiguate with `@kind:<id>`.
+async fn resolve_resource(
+    db: &flamejob_db::Db,
+    rref: &crate::hcargs::ResourceRef,
+    kind: &str,
+) -> Result<ResolveOutcome, AppError> {
+    if let Some(id) = rref.explicit_id {
+        let k: Option<String> = sqlx::query_scalar("SELECT kind::text FROM files WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+        return Ok(match k {
+            None => ResolveOutcome::NotFound,
+            Some(k) if k == kind => ResolveOutcome::Resolved(id),
+            Some(_) => ResolveOutcome::WrongKind,
+        });
+    }
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM files WHERE name = $1 AND kind::text = $2")
+            .bind(&rref.raw)
+            .bind(kind)
+            .fetch_all(db)
+            .await?;
+    Ok(match ids.len() {
+        0 => ResolveOutcome::NotFound,
+        1 => ResolveOutcome::Resolved(ids[0]),
+        _ => ResolveOutcome::Ambiguous,
+    })
+}
+
+/// Resolve a reference to a single file id, turning anything but a clean hit
+/// into a `400` with actionable guidance. Used at submit time.
+async fn resolve_one(
+    db: &flamejob_db::Db,
+    rref: &crate::hcargs::ResourceRef,
+    kind: &str,
+) -> Result<Uuid, AppError> {
+    match resolve_resource(db, rref, kind).await? {
+        ResolveOutcome::Resolved(id) => Ok(id),
+        ResolveOutcome::NotFound => Err(AppError::BadRequest(format!(
+            "no ingested {kind} named `{}` — upload it first, or reference it as @{kind}:<id>",
+            rref.raw
+        ))),
+        ResolveOutcome::Ambiguous => Err(AppError::BadRequest(format!(
+            "`{}` matches more than one ingested {kind} — disambiguate with @{kind}:<id>",
+            rref.raw
+        ))),
+        ResolveOutcome::WrongKind => Err(AppError::BadRequest(format!(
+            "`{}` is not a {kind}",
+            rref.raw
+        ))),
+    }
+}
+
+/// Resolve a reference for the live endpoint, reporting the outcome as a status
+/// string instead of failing — so the UI can show each derived resource.
+async fn resolve_status(
+    db: &flamejob_db::Db,
+    rref: &crate::hcargs::ResourceRef,
+    kind: &str,
+) -> Result<ResolvedResource, AppError> {
+    let (file_id, status) = match resolve_resource(db, rref, kind).await? {
+        ResolveOutcome::Resolved(id) => (Some(id), "resolved"),
+        ResolveOutcome::Ambiguous => (None, "ambiguous"),
+        ResolveOutcome::NotFound => (None, "not_found"),
+        ResolveOutcome::WrongKind => (None, "wrong_kind"),
+    };
+    Ok(ResolvedResource {
+        raw: rref.raw.clone(),
+        file_id,
+        status: status.to_string(),
+    })
+}
+
+/// POST /jobs/args/validate — live-validate a custom hashcat argument string
+/// (the "custom cracking method" field), returning per-token diagnostics and a
+/// preview of the effective command. Semi-custom mode validates the added
+/// tuning flags; full-custom mode parses the whole command, resolves its
+/// resources against the caller's ingested files, and returns the derived
+/// config for the UI's read-only dropdowns. Side-effect free; the authoritative
+/// check runs again in `create_job`. Gated on `SubmitJobs`.
 #[utoipa::path(
     post, path = "/jobs/args/validate", tag = "jobs", security(("bearer" = [])),
     request_body = ArgValidateRequest,
@@ -538,11 +691,112 @@ async fn create_job(
     )
 )]
 async fn validate_args(
+    State(state): State<AppState>,
     auth: AuthUser,
     Json(body): Json<ArgValidateRequest>,
 ) -> Result<Json<ArgValidateResponse>, AppError> {
     auth.require(Capability::SubmitJobs)?;
     let tokens = crate::hcargs::tokenize(&body.raw);
+
+    if let ArgMode::FullCustom = body.mode {
+        let parsed = crate::hcargs::parse_full(&tokens);
+        let mut ok = parsed.ok;
+        let mut errors: Vec<ArgDiagnostic> = parsed
+            .errors
+            .iter()
+            .map(|d| ArgDiagnostic {
+                index: d.index,
+                token: d.token.clone(),
+                reason: d.reason.clone(),
+            })
+            .collect();
+
+        // -m vs the selected hashlist (only checkable when a hashlist is given).
+        if let (Some(ht), Some(hid)) = (parsed.hash_type, body.hashlist_id) {
+            let hlt: Option<i32> =
+                sqlx::query_scalar("SELECT hash_type FROM hashlists WHERE id = $1")
+                    .bind(hid)
+                    .fetch_optional(&state.db)
+                    .await?;
+            if let Some(hlt) = hlt {
+                if hlt != ht {
+                    ok = false;
+                    errors.push(ArgDiagnostic {
+                        index: 0,
+                        token: format!("-m {ht}"),
+                        reason: format!("doesn't match the selected hashlist's hash type ({hlt})"),
+                    });
+                }
+            }
+        }
+
+        // Resolve resources for the derived dropdowns; unresolved ⇒ not ok.
+        let wordlist = match &parsed.wordlist {
+            Some(r) => Some(resolve_status(&state.db, r, "wordlist").await?),
+            None => None,
+        };
+        let mut rules = Vec::new();
+        for r in &parsed.rules {
+            rules.push(resolve_status(&state.db, r, "rule").await?);
+        }
+        for res in wordlist.iter().chain(rules.iter()) {
+            if res.status != "resolved" {
+                ok = false;
+                errors.push(ArgDiagnostic {
+                    index: 0,
+                    token: res.raw.clone(),
+                    reason: format!(
+                        "{} — reference an ingested file by name, or as @kind:<id>",
+                        res.status.replace('_', " ")
+                    ),
+                });
+            }
+        }
+
+        let am = parsed.attack_mode.unwrap_or(0);
+        let mut effective_preview: Vec<String> = vec![
+            "hashcat".into(),
+            "-m".into(),
+            parsed
+                .hash_type
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "<from hashlist>".into()),
+            "-a".into(),
+            am.to_string(),
+        ];
+        if let Some(w) = &parsed.wordlist {
+            effective_preview.push(w.raw.clone());
+        }
+        if let Some(m) = &parsed.mask {
+            effective_preview.push(m.clone());
+        }
+        for r in &parsed.rules {
+            effective_preview.push("-r".into());
+            effective_preview.push(r.raw.clone());
+        }
+        effective_preview.push("--session=<id>".into());
+        effective_preview.push("--outfile=<managed>".into());
+        effective_preview.push("--quiet".into());
+        effective_preview.extend(parsed.extra_args.clone());
+
+        let derived = DerivedConfig {
+            attack_mode: am,
+            hash_type: parsed.hash_type,
+            wordlist,
+            rules,
+            mask: parsed.mask.clone(),
+        };
+
+        return Ok(Json(ArgValidateResponse {
+            ok,
+            normalized: parsed.extra_args,
+            effective_preview,
+            errors,
+            derived: Some(derived),
+        }));
+    }
+
+    // Semi-custom (and structured): validate the added tuning flags only.
     let report = crate::hcargs::validate(
         &tokens,
         &crate::hcargs::Ctx {
@@ -563,6 +817,7 @@ async fn validate_args(
                 reason: d.reason,
             })
             .collect(),
+        derived: None,
     }))
 }
 

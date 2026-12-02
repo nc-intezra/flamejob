@@ -30,6 +30,21 @@ pub struct MeResponse {
     pub roles: Vec<Role>,
 }
 
+/// Which argument-composition mode produced this job's config. `Structured`
+/// (the default, and what every pre-existing job deserializes to) means the
+/// dropdowns alone built the config; `SemiCustom` means vetted tuning flags were
+/// added in `extra_args`; `FullCustom` means the whole command was typed and the
+/// structured fields were derived from it. The server always re-derives and
+/// re-validates on submit — this field is provenance, not a trust input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgMode {
+    #[default]
+    Structured,
+    SemiCustom,
+    FullCustom,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobConfig {
     pub wordlist_file_id: Option<Uuid>,
@@ -38,6 +53,14 @@ pub struct JobConfig {
     pub mask: Option<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// The custom command/flags as the operator typed them (semi- or
+    /// full-custom mode), kept for audit and to re-populate the field when a job
+    /// is cloned or edited. Null in structured mode.
+    #[serde(default)]
+    pub custom_raw: Option<String>,
+    /// How this config was composed. Defaults to `Structured` for back-compat.
+    #[serde(default)]
+    pub arg_mode: ArgMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -56,9 +79,49 @@ pub struct JobCreate {
 pub struct ArgValidateRequest {
     /// The raw text from the custom-args field, exactly as typed.
     pub raw: String,
-    /// The attack mode chosen in the dropdown (`-a`), used to cross-check flags
-    /// (e.g. increment/charset options require a mask attack).
+    /// The attack mode chosen in the dropdown (`-a`), used in semi-custom mode to
+    /// cross-check flags (e.g. increment/charset options require a mask attack).
+    /// Ignored in full-custom mode, where `-a` comes from the typed command.
     pub attack_mode: i16,
+    /// Which mode to validate as. Defaults to `semi_custom` for back-compat.
+    #[serde(default = "default_semi")]
+    pub mode: ArgMode,
+    /// Full-custom only: the selected hashlist, so a typed `-m` can be checked
+    /// against its hash type and resources resolved for the caller's files.
+    #[serde(default)]
+    pub hashlist_id: Option<Uuid>,
+}
+
+fn default_semi() -> ArgMode {
+    ArgMode::SemiCustom
+}
+
+/// One resource reference parsed from a full-custom command, with the outcome of
+/// resolving its name against the caller's ingested files.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResolvedResource {
+    /// The name (or `@kind:<id>` reference) as typed.
+    pub raw: String,
+    /// The resolved file id, when exactly one ingested file matched.
+    pub file_id: Option<Uuid>,
+    /// `resolved` | `ambiguous` | `not_found` | `wrong_kind`.
+    pub status: String,
+}
+
+/// What a full-custom command parsed and resolved to, for the UI's read-only
+/// derived dropdowns. Present only when the request `mode` is `full_custom`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DerivedConfig {
+    /// Attack mode parsed from `-a`.
+    pub attack_mode: i16,
+    /// Hash type parsed from `-m`, if the command set one.
+    pub hash_type: Option<i32>,
+    /// The wordlist positional (for `-a 0`), resolved; null for mask attacks.
+    pub wordlist: Option<ResolvedResource>,
+    /// Rule files from `-r`, resolved in order.
+    pub rules: Vec<ResolvedResource>,
+    /// The literal mask (for `-a 3`); null otherwise.
+    pub mask: Option<String>,
 }
 
 /// One rejected token in an argument-validation response.
@@ -82,6 +145,9 @@ pub struct ArgValidateResponse {
     pub normalized: Vec<String>,
     pub effective_preview: Vec<String>,
     pub errors: Vec<ArgDiagnostic>,
+    /// Full-custom only: the parsed + resolved config for the derived dropdowns.
+    #[serde(default)]
+    pub derived: Option<DerivedConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -604,11 +670,14 @@ impl Event {
         LoginRequest,
         LoginResponse,
         MeResponse,
+        ArgMode,
         JobConfig,
         JobCreate,
         ArgValidateRequest,
         ArgDiagnostic,
         ArgValidateResponse,
+        ResolvedResource,
+        DerivedConfig,
         JobView,
         JobHistoryView,
         TaskView,
