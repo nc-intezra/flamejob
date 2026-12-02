@@ -4,7 +4,7 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.5.1] - 2026-12-02
 
 ### Added
 - **Combinator and hybrid attacks in full-custom mode.** The full-custom command
