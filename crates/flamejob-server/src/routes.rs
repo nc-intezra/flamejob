@@ -484,12 +484,17 @@ async fn create_job(
                 Some(r) => Some(resolve_one(&state.db, r, "wordlist").await?),
                 None => None,
             };
+            let wordlist_file_id2 = match &parsed.wordlist2 {
+                Some(r) => Some(resolve_one(&state.db, r, "wordlist").await?),
+                None => None,
+            };
             let mut rule_file_ids = Vec::new();
             for r in &parsed.rules {
                 rule_file_ids.push(resolve_one(&state.db, r, "rule").await?);
             }
             let cfg = JobConfig {
                 wordlist_file_id,
+                wordlist_file_id2,
                 rule_file_ids,
                 mask: parsed.mask,
                 extra_args: parsed.extra_args,
@@ -735,11 +740,15 @@ async fn validate_args(
             Some(r) => Some(resolve_status(&state.db, r, "wordlist").await?),
             None => None,
         };
+        let wordlist2 = match &parsed.wordlist2 {
+            Some(r) => Some(resolve_status(&state.db, r, "wordlist").await?),
+            None => None,
+        };
         let mut rules = Vec::new();
         for r in &parsed.rules {
             rules.push(resolve_status(&state.db, r, "rule").await?);
         }
-        for res in wordlist.iter().chain(rules.iter()) {
+        for res in wordlist.iter().chain(wordlist2.iter()).chain(rules.iter()) {
             if res.status != "resolved" {
                 ok = false;
                 errors.push(ArgDiagnostic {
@@ -764,11 +773,18 @@ async fn validate_args(
             "-a".into(),
             am.to_string(),
         ];
-        if let Some(w) = &parsed.wordlist {
-            effective_preview.push(w.raw.clone());
+        // Order the positionals exactly as the runner will (same helper).
+        let (p1, p2) = flamejob_core::order_positionals(
+            am,
+            parsed.wordlist.as_ref().map(|r| r.raw.clone()),
+            parsed.wordlist2.as_ref().map(|r| r.raw.clone()),
+            parsed.mask.clone(),
+        );
+        if let Some(x) = p1 {
+            effective_preview.push(x);
         }
-        if let Some(m) = &parsed.mask {
-            effective_preview.push(m.clone());
+        if let Some(x) = p2 {
+            effective_preview.push(x);
         }
         for r in &parsed.rules {
             effective_preview.push("-r".into());
@@ -783,6 +799,7 @@ async fn validate_args(
             attack_mode: am,
             hash_type: parsed.hash_type,
             wordlist,
+            wordlist2,
             rules,
             mask: parsed.mask.clone(),
         };

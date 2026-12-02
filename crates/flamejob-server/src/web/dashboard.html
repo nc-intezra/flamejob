@@ -1648,7 +1648,7 @@ function applyArgMode(m){
   showFld("semiFld",semi); showFld("fullFld",full);
   document.getElementById("argCheck").style.display=(semi||full)?"block":"none";
   document.getElementById("argHint").textContent = full
-    ? "Type the whole hashcat command; -m/-a and resources are read from it (resources must be ingested files)."
+    ? "Type the whole hashcat command (-a 0/1/3/6/7); -m/-a and resources are read from it (wordlists/rules must be ingested files)."
     : semi ? "Structured fields stay in control; add only extra tuning flags here." : "";
   if(semi||full) runArgValidate(); else { ARG_OK=true; ARG_LAST=null; setSubmitEnabled(); }
 }
@@ -1675,6 +1675,7 @@ function renderArgCheck(r,mode){
     const dd=r.derived, parts=[`<b>-a</b> ${dd.attack_mode}`];
     if(dd.hash_type!=null) parts.push(`<b>-m</b> ${dd.hash_type}`);
     if(dd.wordlist) parts.push(`<b>wordlist</b> ${esc(dd.wordlist.raw)} (${esc(dd.wordlist.status)})`);
+    if(dd.wordlist2) parts.push(`<b>wordlist 2</b> ${esc(dd.wordlist2.raw)} (${esc(dd.wordlist2.status)})`);
     (dd.rules||[]).forEach(rr=>parts.push(`<b>rule</b> ${esc(rr.raw)} (${esc(rr.status)})`));
     if(dd.mask) parts.push(`<b>mask</b> ${esc(dd.mask)}`);
     d.innerHTML="Derived: "+parts.join(" · ");

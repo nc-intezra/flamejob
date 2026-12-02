@@ -247,6 +247,7 @@ async fn main() -> Result<()> {
                     priority: Some(priority),
                     config: JobConfig {
                         wordlist_file_id,
+                        wordlist_file_id2: None,
                         rule_file_ids,
                         mask,
                         extra_args: vec![],

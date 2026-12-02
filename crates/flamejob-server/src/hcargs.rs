@@ -849,10 +849,27 @@ pub struct FullParse {
     pub attack_mode: Option<i16>,
     pub hash_type: Option<i32>,
     pub wordlist: Option<ResourceRef>,
+    /// Second wordlist, for combinator (`-a 1`); `None` otherwise.
+    pub wordlist2: Option<ResourceRef>,
     pub rules: Vec<ResourceRef>,
     pub mask: Option<String>,
     pub extra_args: Vec<String>,
     pub errors: Vec<Diagnostic>,
+}
+
+/// Parse a positional that must be a dictionary into a `ResourceRef`, recording
+/// a diagnostic for a malformed `@`-reference.
+fn dict_ref(errors: &mut Vec<Diagnostic>, idx: usize, raw: &str) -> Option<ResourceRef> {
+    if ResourceRef::looks_explicit(raw) && ResourceRef::parse(raw).explicit_id.is_none() {
+        errors.push(diag(
+            idx,
+            raw,
+            "invalid reference (expected @wordlist:<uuid>)",
+        ));
+        None
+    } else {
+        Some(ResourceRef::parse(raw))
+    }
 }
 
 impl FullParse {
@@ -1008,22 +1025,19 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
         }
     }
 
+    const SUPPORTED: [i16; 5] = [0, 1, 3, 6, 7];
     let am = match attack_mode {
-        Some(a) if a == 0 || a == 3 => Some(a),
+        Some(a) if SUPPORTED.contains(&a) => Some(a),
         Some(other) => {
             errors.push(diag(
                 0,
                 &format!("-a {other}"),
-                "full-custom mode supports only -a 0 (wordlist) or -a 3 (mask)",
+                "full-custom supports -a 0 (wordlist), -a 1 (combinator), -a 3 (mask), -a 6 (hybrid wordlist+mask), -a 7 (hybrid mask+wordlist)",
             ));
             None
         }
         None => {
-            errors.push(diag(
-                0,
-                "-a",
-                "missing required -a (attack mode): use -a 0 (wordlist) or -a 3 (mask)",
-            ));
+            errors.push(diag(0, "-a", "missing required -a (attack mode)"));
             None
         }
     };
@@ -1038,57 +1052,89 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
     errors.extend(semi.errors);
     let extra_args = semi.normalized;
 
+    // `-r` rule files apply only to a straight wordlist attack; combinator uses
+    // -j/-k (tuning flags) and hybrids take no rules.
+    if !rules.is_empty() && am.is_some() && am != Some(0) {
+        errors.push(diag(
+            0,
+            "-r",
+            "rules (-r) apply only to a straight wordlist attack (-a 0)",
+        ));
+    }
+
     let mut wordlist = None;
+    let mut wordlist2 = None;
     let mut mask = None;
+    let np = positionals.len();
+    let pos = |i: usize| positionals.get(i).map(|(idx, raw)| (*idx, raw.clone()));
     match am {
         Some(0) => {
-            if positionals.is_empty() {
+            if np != 1 {
                 errors.push(diag(
                     0,
-                    "(wordlist)",
-                    "a wordlist attack (-a 0) needs one wordlist — name it, or use @wordlist:<id>",
+                    "(positionals)",
+                    "a wordlist attack (-a 0) takes exactly one wordlist",
                 ));
-            } else {
-                let (pidx, praw) = positionals[0].clone();
-                if ResourceRef::looks_explicit(&praw)
-                    && ResourceRef::parse(&praw).explicit_id.is_none()
-                {
-                    errors.push(diag(
-                        pidx,
-                        &praw,
-                        "invalid reference (expected @wordlist:<uuid>)",
-                    ));
-                } else {
-                    wordlist = Some(ResourceRef::parse(&praw));
-                }
-                for (eidx, eraw) in positionals.iter().skip(1) {
-                    errors.push(diag(
-                        *eidx,
-                        eraw,
-                        "unexpected extra positional — a wordlist attack takes one wordlist",
-                    ));
-                }
+            }
+            if let Some((i, p)) = pos(0) {
+                wordlist = dict_ref(&mut errors, i, &p);
+            }
+        }
+        Some(1) => {
+            if np != 2 {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a combinator attack (-a 1) takes exactly two wordlists (left then right)",
+                ));
+            }
+            if let Some((i, p)) = pos(0) {
+                wordlist = dict_ref(&mut errors, i, &p);
+            }
+            if let Some((i, p)) = pos(1) {
+                wordlist2 = dict_ref(&mut errors, i, &p);
             }
         }
         Some(3) => {
-            if !rules.is_empty() {
+            if np != 1 {
                 errors.push(diag(
                     0,
-                    "-r",
-                    "rules (-r) don't apply to a mask attack (-a 3)",
+                    "(positionals)",
+                    "a mask attack (-a 3) takes exactly one mask",
                 ));
             }
-            if positionals.is_empty() {
-                errors.push(diag(0, "(mask)", "a mask attack (-a 3) needs one mask"));
-            } else {
-                mask = Some(positionals[0].1.clone());
-                for (eidx, eraw) in positionals.iter().skip(1) {
-                    errors.push(diag(
-                        *eidx,
-                        eraw,
-                        "unexpected extra positional — a mask attack takes one mask",
-                    ));
-                }
+            if let Some((_, p)) = pos(0) {
+                mask = Some(p);
+            }
+        }
+        Some(6) => {
+            if np != 2 {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a hybrid attack (-a 6) takes a wordlist then a mask",
+                ));
+            }
+            if let Some((i, p)) = pos(0) {
+                wordlist = dict_ref(&mut errors, i, &p);
+            }
+            if let Some((_, p)) = pos(1) {
+                mask = Some(p);
+            }
+        }
+        Some(7) => {
+            if np != 2 {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a hybrid attack (-a 7) takes a mask then a wordlist",
+                ));
+            }
+            if let Some((_, p)) = pos(0) {
+                mask = Some(p);
+            }
+            if let Some((i, p)) = pos(1) {
+                wordlist = dict_ref(&mut errors, i, &p);
             }
         }
         _ => {}
@@ -1099,6 +1145,7 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
         attack_mode: am,
         hash_type,
         wordlist,
+        wordlist2,
         rules,
         mask,
         extra_args,
@@ -1331,7 +1378,7 @@ mod tests {
         assert!(p
             .errors
             .iter()
-            .any(|e| e.reason.contains("don't apply to a mask")));
+            .any(|e| e.reason.contains("straight wordlist")));
     }
 
     #[test]
@@ -1346,9 +1393,12 @@ mod tests {
 
     #[test]
     fn full_rejects_unsupported_attack_mode() {
-        let p = parse_full(&toks(&["-a", "1", "a.txt", "b.txt"]));
+        let p = parse_full(&toks(&["-a", "9", "x"]));
         assert!(!p.ok);
-        assert!(p.errors.iter().any(|e| e.reason.contains("only -a 0")));
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("full-custom supports")));
     }
 
     #[test]
@@ -1358,7 +1408,7 @@ mod tests {
         assert!(p
             .errors
             .iter()
-            .any(|e| e.reason.contains("needs one wordlist")));
+            .any(|e| e.reason.contains("exactly one wordlist")));
     }
 
     #[test]
@@ -1368,7 +1418,7 @@ mod tests {
         assert!(p
             .errors
             .iter()
-            .any(|e| e.reason.contains("extra positional")));
+            .any(|e| e.reason.contains("exactly one wordlist")));
     }
 
     #[test]
@@ -1427,5 +1477,80 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.reason.contains("-m expects an integer")));
+    }
+
+    #[test]
+    fn full_combinator_two_dicts() {
+        let p = parse_full(&toks(&["-a", "1", "left.txt", "right.txt"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.attack_mode, Some(1));
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "left.txt");
+        assert_eq!(p.wordlist2.as_ref().unwrap().raw, "right.txt");
+        assert!(p.mask.is_none());
+    }
+
+    #[test]
+    fn full_combinator_requires_exactly_two() {
+        let one = parse_full(&toks(&["-a", "1", "only.txt"]));
+        assert!(!one.ok);
+        assert!(one.errors.iter().any(|e| e.reason.contains("exactly two")));
+        let three = parse_full(&toks(&["-a", "1", "a", "b", "c"]));
+        assert!(!three.ok);
+    }
+
+    #[test]
+    fn full_combinator_allows_rule_left_right() {
+        // -j/-k are combinator-only and were unusable while -a 1 was rejected.
+        let p = parse_full(&toks(&[
+            "-a",
+            "1",
+            "left.txt",
+            "right.txt",
+            "-j",
+            "c",
+            "-k",
+            "u",
+        ]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.extra_args, toks(&["-j", "c", "-k", "u"]));
+    }
+
+    #[test]
+    fn full_combinator_rejects_rules_file() {
+        let p = parse_full(&toks(&["-a", "1", "a.txt", "b.txt", "-r", "x.rule"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("straight wordlist")));
+    }
+
+    #[test]
+    fn full_hybrid_6_dict_then_mask() {
+        let p = parse_full(&toks(&["-a", "6", "rockyou.txt", "?d?d?d"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.attack_mode, Some(6));
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "rockyou.txt");
+        assert_eq!(p.mask.as_deref(), Some("?d?d?d"));
+        assert!(p.wordlist2.is_none());
+    }
+
+    #[test]
+    fn full_hybrid_7_mask_then_dict() {
+        let p = parse_full(&toks(&["-a", "7", "?d?d?d", "rockyou.txt"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.attack_mode, Some(7));
+        assert_eq!(p.mask.as_deref(), Some("?d?d?d"));
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "rockyou.txt");
+    }
+
+    #[test]
+    fn full_hybrid_wrong_positional_count() {
+        let p = parse_full(&toks(&["-a", "6", "rockyou.txt"]));
+        assert!(!p.ok);
+        assert!(p
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("wordlist then a mask")));
     }
 }

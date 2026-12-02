@@ -352,13 +352,27 @@ impl RemoteRunner {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        // `primary` is either a mask string or a path to an uploaded wordlist
-        // under the server's data_dir (basename = file id). Masks travel inline;
-        // wordlists are referenced by id for the agent to fetch.
-        let (mask, wordlist) = match file_id_of_path(&task.primary).await {
-            Some(id) => (None, Some(id)),
-            None => (Some(task.primary.clone()), None),
-        };
+        // Each positional is either a path to an uploaded file under the server's
+        // data_dir (basename = file id) or a mask string. Dictionaries travel by
+        // id (the agent fetches them); masks travel inline. The agent re-orders
+        // the positionals for the attack mode via `order_positionals`, so the two
+        // dictionaries go in `wordlist`/`wordlist2` and the mask in `mask`
+        // regardless of their positional order here.
+        let mut wordlist = None;
+        let mut wordlist2 = None;
+        let mut mask = None;
+        for pos in std::iter::once(task.primary.clone()).chain(task.secondary.clone()) {
+            match file_id_of_path(&pos).await {
+                Some(id) => {
+                    if wordlist.is_none() {
+                        wordlist = Some(id);
+                    } else {
+                        wordlist2 = Some(id);
+                    }
+                }
+                None => mask = Some(pos),
+            }
+        }
         let mut rules = Vec::new();
         for r in &task.rules {
             if let Some(id) = file_id_of_path(r).await {
@@ -372,6 +386,7 @@ impl RemoteRunner {
             hashes,
             mask,
             wordlist,
+            wordlist2,
             rules,
             keyspace_offset: task.keyspace_offset,
             keyspace_len: task.keyspace_len,
@@ -885,6 +900,7 @@ mod tests {
             hashes: vec![],
             mask: Some("?d?d".into()),
             wordlist: None,
+            wordlist2: None,
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -913,6 +929,7 @@ mod tests {
             hashes: vec![],
             mask: Some("?d?d?d?d".into()),
             wordlist: None,
+            wordlist2: None,
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -930,6 +947,7 @@ mod tests {
             hashes: vec![],
             mask: Some("?d?d".into()),
             wordlist: None,
+            wordlist2: None,
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,

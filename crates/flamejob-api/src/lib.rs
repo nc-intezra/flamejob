@@ -48,6 +48,10 @@ pub enum ArgMode {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobConfig {
     pub wordlist_file_id: Option<Uuid>,
+    /// Second wordlist, for combinator attacks (`-a 1`): the right-hand
+    /// dictionary. `None` for every other attack mode.
+    #[serde(default)]
+    pub wordlist_file_id2: Option<Uuid>,
     #[serde(default)]
     pub rule_file_ids: Vec<Uuid>,
     pub mask: Option<String>,
@@ -116,11 +120,14 @@ pub struct DerivedConfig {
     pub attack_mode: i16,
     /// Hash type parsed from `-m`, if the command set one.
     pub hash_type: Option<i32>,
-    /// The wordlist positional (for `-a 0`), resolved; null for mask attacks.
+    /// The (first) wordlist positional, resolved; null for a pure mask attack.
     pub wordlist: Option<ResolvedResource>,
+    /// The second wordlist, for combinator (`-a 1`); null otherwise.
+    pub wordlist2: Option<ResolvedResource>,
     /// Rule files from `-r`, resolved in order.
     pub rules: Vec<ResolvedResource>,
-    /// The literal mask (for `-a 3`); null otherwise.
+    /// The literal mask (for `-a 3`, or the mask side of a hybrid attack); null
+    /// otherwise.
     pub mask: Option<String>,
 }
 
