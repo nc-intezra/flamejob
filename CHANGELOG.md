@@ -4,6 +4,24 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-03
+
+### Fixed
+- **AD/LDAP directory connections now honor `ca_bundle_pem` and
+  `verify_hostname`.** The directory client handed `ldap3` default connection
+  settings, so its rustls stack trusted only the host's native root store and
+  silently ignored both settings. Connecting to a domain controller that
+  presents an internal Enterprise-CA certificate, or addressing it by IP or
+  short name, failed at the TLS handshake — and because enabling directory auth
+  is gated on a passing connection test, that blocked the feature entirely. The
+  client now builds its own rustls `ClientConfig`: trust anchors are the native
+  roots plus any certificates parsed from `ca_bundle_pem`; `verify_hostname =
+  false` verifies the chain but tolerates a hostname mismatch;
+  `allow_insecure_tls` is unchanged. Pinned to the `ring` crypto provider (no
+  OpenSSL/native-tls, matching the project's TLS posture). The connection test
+  also no longer mislabels a non-credential service-bind failure as "invalid
+  credentials". No migration; no API/schema change. (#63)
+
 ## [2.5.1] - 2026-12-02
 
 ### Added
