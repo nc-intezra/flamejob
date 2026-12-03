@@ -16,6 +16,10 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 mod gpu;
+// Control-plane TLS trust (wss:// + enroll/download over https): native roots
+// plus an optional operator --ca-bundle, built once and shared by the WebSocket
+// connector and the reqwest clients.
+mod tls;
 // Unix-only: `fj-agent setup-xorg` provisions the dedicated Coolbits Xorg (with
 // per-GPU virtual displays) that NVIDIA fan control needs on a headless box, and
 // wires the agent to it. Not applicable on Windows (no nvidia-settings/Xorg).
@@ -29,9 +33,19 @@ mod service;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "fj-agent", about = "flamejob distributed worker agent")]
 struct Args {
-    /// flamejobd base URL, e.g. http://host:8099
+    /// flamejobd base URL, e.g. http://host:8099 (use https:// for a TLS
+    /// control plane; the task-stream WebSocket follows the same scheme).
     #[arg(long, env = "FJ_AGENT_SERVER", default_value = "http://127.0.0.1:8099")]
     server: String,
+    /// Path to a PEM bundle of extra CA certificates to trust for the control
+    /// plane (a private / Enterprise CA), on top of the host's native root
+    /// store. Only relevant when --server is https://.
+    #[arg(long, env = "FJ_AGENT_CA_BUNDLE")]
+    ca_bundle: Option<PathBuf>,
+    /// Skip TLS certificate verification for the control-plane connection
+    /// (DANGEROUS — lab/testing only; accepts any certificate).
+    #[arg(long, env = "FJ_AGENT_INSECURE_TLS")]
+    insecure_tls: bool,
     /// Human-readable agent name.
     #[arg(long, env = "FJ_AGENT_NAME", default_value = "agent")]
     name: String,
@@ -239,6 +253,14 @@ pub(crate) async fn run_agent(args: Args) -> Result<()> {
     let hashcat = args.hashcat.clone().unwrap_or_else(default_hashcat);
     ensure_data_dir(&data_dir)?;
 
+    // Build the shared TLS trust (native roots + optional --ca-bundle, or the
+    // --insecure-tls escape hatch) before any control-plane call. Inert for a
+    // plain http://ws:// control plane.
+    tls::init(tls::TlsOptions {
+        ca_bundle: args.ca_bundle.clone(),
+        insecure: args.insecure_tls,
+    })?;
+
     let pki_dir = data_dir.join("pki");
     let cert_path = pki_dir.join("agent.pem");
     let key_path = pki_dir.join("agent.key.pem");
@@ -324,7 +346,7 @@ async fn enroll(args: &Args, cert_path: &Path, key_path: &Path, pki_dir: &Path) 
         csr_pem,
     };
     let url = format!("{}/agent/enroll", args.server.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    let resp = tls::http()
         .post(&url)
         .json(&body)
         .send()
@@ -354,9 +376,17 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
         format!("{base}/agent/stream")
     };
     tracing::info!(%ws_url, "connecting to task stream");
-    let (ws, _resp) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .context("ws connect")?;
+    // connect_async has no TLS backend compiled in; use the _tls_with_config
+    // form with our shared rustls connector so wss:// works (and ws:// still
+    // connects plainly — the connector is ignored for a non-TLS scheme).
+    let (ws, _resp) = tokio_tungstenite::connect_async_tls_with_config(
+        &ws_url,
+        None,
+        false,
+        Some(tls::ws_connector()),
+    )
+    .await
+    .context("ws connect")?;
     let (mut sink, mut stream) = ws.split();
 
     // Outgoing message pump.
@@ -578,7 +608,7 @@ async fn ensure_file(server: &str, cert_pem: &str, data_dir: &Path, id: Uuid) ->
         return Ok(dest);
     }
     let url = format!("{}/agent/files/{}", server.trim_end_matches('/'), id);
-    let resp = reqwest::Client::new()
+    let resp = tls::http()
         .get(&url)
         .header("x-agent-cert", hex::encode(cert_pem.as_bytes()))
         .send()
