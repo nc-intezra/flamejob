@@ -5,7 +5,17 @@
 //! `resolve` and is unit-tested. CI has no directory server, so these functions
 //! are not exercised there.
 
+use std::sync::Arc;
+
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::{ring, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
+};
 
 use super::util::{
     describe_bind_error, escape_filter, extract_ad_sub_code, format_sid, password_is_bindable,
@@ -49,14 +59,196 @@ fn connect_settings(cfg: &DirectoryConfig) -> LdapConnSettings {
     if cfg.transport == Transport::StartTls {
         s = s.set_starttls(true);
     }
+    // For TLS transports, hand ldap3 a client config we build ourselves so that
+    // a private-CA `ca_bundle_pem` is actually trusted and `verify_hostname` is
+    // honored. Without this, ldap3 trusts only the host's native root store and
+    // ignores both settings — which is why connecting to a DC with an internal
+    // Enterprise CA, or by IP/short name, failed.
+    if let Some(config) = build_tls_config(cfg) {
+        s = s.set_config(config);
+    }
     if cfg.transport.is_tls() && cfg.allow_insecure_tls {
+        // Also lets ldap3 substitute a placeholder ServerName when the host is a
+        // bare IP address (its only use of this flag once a config is supplied).
         s = s.set_no_tls_verify(true);
     }
-    // NOTE (follow-up): an in-DB `ca_bundle_pem` for a private CA is accepted and
-    // stored, but not yet wired into the rustls client config here; today TLS
-    // trusts the system root store (or, in a lab, `allow_insecure_tls`). Wiring a
-    // custom trust anchor is tracked for a later increment.
     s
+}
+
+/// The crypto provider for the LDAP client's TLS, pinned to `ring` to match
+/// ldap3 and axum-server (keeps the build OpenSSL-free). Passed explicitly so
+/// config construction never depends on a process-wide default being installed.
+fn tls_provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+/// Build the trust anchors: the host's native roots plus any certificates parsed
+/// from the operator-supplied `ca_bundle_pem` (for a private/Enterprise CA).
+fn build_root_store(cfg: &DirectoryConfig) -> RootCertStore {
+    let mut store = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = store.add(cert);
+    }
+    if let Some(text) = cfg
+        .ca_bundle_pem
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(items) = pem::parse_many(text) {
+            for item in items {
+                if item.tag() == "CERTIFICATE" {
+                    let _ = store.add(CertificateDer::from(item.into_contents()));
+                }
+            }
+        }
+    }
+    store
+}
+
+/// Construct the rustls `ClientConfig` for a TLS transport, honoring
+/// `ca_bundle_pem`, `verify_hostname`, and `allow_insecure_tls`. Returns `None`
+/// for the plaintext transport (ldap3 then does no TLS).
+fn build_tls_config(cfg: &DirectoryConfig) -> Option<Arc<ClientConfig>> {
+    if !cfg.transport.is_tls() {
+        return None;
+    }
+    let provider = tls_provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .ok()?;
+
+    let config = if cfg.allow_insecure_tls {
+        // Lab only: trust any certificate (chain and hostname both skipped).
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+            .with_no_client_auth()
+    } else if !cfg.verify_hostname {
+        // Verify the chain against the trust anchors, but tolerate a hostname
+        // mismatch (e.g. connecting to a DC by IP or short name).
+        let roots = Arc::new(build_root_store(cfg));
+        let inner = WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .build()
+            .ok()?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NameOptionalVerifier { inner }))
+            .with_no_client_auth()
+    } else {
+        // Default: full chain + hostname verification against the trust anchors.
+        builder
+            .with_root_certificates(build_root_store(cfg))
+            .with_no_client_auth()
+    };
+    Some(Arc::new(config))
+}
+
+/// Trust-everything verifier for `allow_insecure_tls` (lab use, warned in the UI).
+#[derive(Debug)]
+struct NoCertVerification;
+
+impl ServerCertVerifier for NoCertVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+/// Verifier that checks the certificate chain against the trust anchors but
+/// tolerates a hostname mismatch — used when `verify_hostname` is off. Every
+/// other check (trust anchor, signatures, validity window) is delegated to the
+/// inner webpki verifier; only the `NotValidForName` outcome is accepted.
+#[derive(Debug)]
+struct NameOptionalVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for NameOptionalVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            // Chain validated; only the name didn't match, which is what we allow.
+            Err(TlsError::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 fn server_url(cfg: &DirectoryConfig, server: &str) -> String {
@@ -314,11 +506,18 @@ pub async fn test_connection(
             detail: format!("bound as {bind_dn}"),
         }),
         Ok(Err(e)) => {
-            let sub = extract_ad_sub_code(&e.to_string());
+            // Only decode as an AD result-49 bind failure when a `data <hex>`
+            // sub-code is actually present; otherwise surface the raw error so a
+            // non-credential failure isn't mislabeled "invalid credentials".
+            let msg = e.to_string();
+            let detail = match extract_ad_sub_code(&msg) {
+                Some(sub) => describe_bind_error(49, Some(&sub)),
+                None => format!("service bind failed: {msg}"),
+            };
             steps.push(TestStep {
                 name: "service-bind".into(),
                 ok: false,
-                detail: describe_bind_error(49, sub.as_deref()),
+                detail,
             });
             return steps;
         }
@@ -361,4 +560,75 @@ pub async fn test_connection(
     }
     let _ = ldap.unbind().await;
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cfg(transport: Transport) -> DirectoryConfig {
+        DirectoryConfig {
+            enabled: false,
+            transport,
+            discovery: "static".into(),
+            domain: None,
+            servers: vec!["dc.corp.example".into()],
+            use_global_catalog: true,
+            base_dn: Some("DC=corp,DC=example".into()),
+            bind_dn: Some("CN=svc,DC=corp,DC=example".into()),
+            bind_password_enc: None,
+            user_filter: "(sAMAccountName=%u)".into(),
+            login_attributes: vec!["sAMAccountName".into()],
+            ca_bundle_pem: None,
+            verify_hostname: true,
+            allow_insecure_tls: false,
+            plaintext_ack: false,
+            group_source: "token_groups".into(),
+            cache_ttl_secs: 600,
+            on_directory_down: "fail_closed".into(),
+            default_role: None,
+            jwt_ttl_hours: 8,
+            last_test_ok_at: None,
+        }
+    }
+
+    #[test]
+    fn plaintext_has_no_tls_config() {
+        // Plaintext transport must not attach a TLS config (ldap3 does no TLS).
+        assert!(build_tls_config(&base_cfg(Transport::Plaintext)).is_none());
+    }
+
+    #[test]
+    fn tls_transports_build_a_config() {
+        // Both TLS transports produce a client config (default full verification).
+        assert!(build_tls_config(&base_cfg(Transport::Ldaps)).is_some());
+        assert!(build_tls_config(&base_cfg(Transport::StartTls)).is_some());
+    }
+
+    #[test]
+    fn malformed_ca_bundle_is_ignored_not_fatal() {
+        // A bad PEM must not break config construction — it falls back to the
+        // native roots rather than erroring.
+        let mut cfg = base_cfg(Transport::Ldaps);
+        cfg.ca_bundle_pem = Some("-----BEGIN NONSENSE-----\nxxxx\n".into());
+        assert!(build_tls_config(&cfg).is_some());
+    }
+
+    #[test]
+    fn insecure_tls_builds_a_config_without_roots() {
+        // allow_insecure_tls uses the trust-all verifier, so it never depends on
+        // any trust anchors being present.
+        let mut cfg = base_cfg(Transport::Ldaps);
+        cfg.allow_insecure_tls = true;
+        assert!(build_tls_config(&cfg).is_some());
+    }
+
+    #[test]
+    fn name_optional_path_does_not_panic() {
+        // verify_hostname=false exercises the webpki builder; just ensure it is
+        // infallible from our side (result depends on available native roots).
+        let mut cfg = base_cfg(Transport::Ldaps);
+        cfg.verify_hostname = false;
+        let _ = build_tls_config(&cfg);
+    }
 }

@@ -68,3 +68,9 @@ axum-server = { version = "0.9", default-features = false, features = ["tls-rust
 # Directory (AD/LDAP) client for Phase 5 auth. rustls TLS to match the project's
 # TLS posture (no OpenSSL/native-tls). No default features (drop the sync client).
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+# A custom rustls ClientConfig is built for the LDAP client so an operator-supplied
+# private-CA bundle (`ca_bundle_pem`) and the `verify_hostname` toggle are honored;
+# `ring` matches ldap3/axum-server's provider (still no OpenSSL/native-tls).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
