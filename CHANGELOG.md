@@ -4,6 +4,20 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Agent control-plane TLS (`wss://` + `https://`).** `fj-agent` can now connect
+  to a TLS control plane. An `https://` `--server`/`FJ_AGENT_SERVER` makes the
+  task-stream WebSocket use `wss://` and the enroll/file-download calls use
+  `https://`. Trust is the host's native root store plus an optional
+  `--ca-bundle` (`FJ_AGENT_CA_BUNDLE`) PEM for a private/Enterprise CA; a
+  `--insecure-tls` (`FJ_AGENT_INSECURE_TLS`) escape hatch skips verification for
+  lab use (logged loudly). rustls is pinned to the `ring` provider to match the
+  server (OpenSSL-free), and one `ClientConfig` is shared by the WebSocket
+  connector and the reqwest clients. Closes the FJ-018 gap where the agent could
+  only speak plain `ws://`/`http://` and trusted public (webpki) roots only.
+
 ## [2.5.2] - 2026-12-03
 
 ### Fixed

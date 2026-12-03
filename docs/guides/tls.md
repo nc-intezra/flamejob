@@ -110,3 +110,35 @@ out.
 | No proxy allowed in the path | Option 3 (native rustls) |
 | Air-gapped / private network, self-signed | Option 2 (`tls internal`) or Option 3 |
 | Want to add/rotate the dashboard cert from the UI, live | Option 4 (Sitewide settings) |
+
+## Agents over TLS (wss://)
+
+The worker agent (`fj-agent`) connects to the control plane for two things: the
+task-stream WebSocket (`/agent/stream`) and the enroll / wordlist-download HTTP
+calls. Both follow the scheme of `--server` (`FJ_AGENT_SERVER`): an `https://`
+base URL makes the agent use `wss://` for the stream and `https://` for the HTTP
+calls automatically.
+
+Trust: the agent trusts the host's **native root store** plus any certificates
+in an optional `--ca-bundle` PEM (`FJ_AGENT_CA_BUNDLE`), so a certificate from a
+public CA works out of the box, and one from a private / Enterprise CA works once
+that CA is in the agent host's trust store **or** passed with `--ca-bundle`. The
+cert's SAN must cover the hostname in `--server`.
+
+```ini
+# Agent → control plane over TLS
+FJ_AGENT_SERVER=https://flamejob.example.com:8443
+# Private/Enterprise CA not in the host trust store (optional):
+FJ_AGENT_CA_BUNDLE=/etc/flamejob-agent/tls/enterprise-ca.pem
+```
+
+`--insecure-tls` (`FJ_AGENT_INSECURE_TLS=1`) disables verification entirely — it
+accepts any certificate and is for lab/testing only; it is logged loudly at
+startup.
+
+If you terminate TLS at a reverse proxy for the browser (Options 1–2) but cannot
+rebuild/redeploy agents, point agents straight at the plain backend
+(`FJ_AGENT_SERVER=http://backend-host:8443`) on a trusted network instead — the
+agent then speaks `ws://`. Note that this leaves the agent↔server traffic (the
+inline hash lines and cracked results) in cleartext on that network, which is
+why `wss://` is preferred for anything beyond a trusted LAN.
