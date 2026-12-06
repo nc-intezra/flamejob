@@ -30,9 +30,21 @@ flamejob-core = { path = "../flamejob-core" }
 flamejob-api = { path = "../flamejob-api" }
 flamejob-runner = { path = "../flamejob-runner" }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# rustls-tls-native-roots gives tungstenite a rustls backend (the default build
+# has NONE, so wss:// could not be used) plus Connector/connect_async_tls_with_config.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util = { workspace = true }
-reqwest = { workspace = true }
+# rustls-tls-native-roots so the enroll/file-download HTTP calls trust the host's
+# native root store (an internal CA installed there), not just webpki public roots.
+reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
+# Agent control-plane TLS (wss:// + enroll/download over https). rustls pinned to
+# the ring provider to match the server crate and keep the build OpenSSL-free; a
+# custom ClientConfig is built so an operator --ca-bundle (private/Enterprise CA)
+# is trusted on top of the native roots. See src/tls.rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+pem = "3"
 hex = "0.4"
 rcgen = { workspace = true }
 serde = { workspace = true }
