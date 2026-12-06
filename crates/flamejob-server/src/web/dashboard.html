@@ -948,9 +948,9 @@ function renderMissionOverview(){ const grid=document.getElementById("fleetGrid"
   al.sort((a,b)=>a[0]-b[0]);
   list.innerHTML = al.length
     ? al.slice(0,6).map(a=>`<div class="malarm"><span class="pri ${a[1]}">${a[0]}</span><span>${esc(a[2])}</span><span class="at">now</span></div>`).join("")
-    : `<div class="malarm ok">● all nominal — no active alarms</div>`;
+    : `<div class="malarm ok">● all nominal, no active alarms</div>`;
   const an=document.getElementById("alarmNote"); if(an) an.textContent = al.length?`${al.filter(x=>x[0]!=="3").length} high · ${al.filter(x=>x[0]==="3").length} low`:"nominal";
-  const fn=document.getElementById("fleetOvNote"); if(fn) fn.textContent = `${m.devs.length} GPU · ${m.maxT?m.maxT+"°C max":"—"}`;
+  const fn=document.getElementById("fleetOvNote"); if(fn) fn.textContent = `${m.devs.length} GPU${m.maxT?", "+m.maxT+"°C max":""}`;
 }
 
 // --- Command palette (Cmd/Ctrl-K), available in every theme ---
@@ -1803,7 +1803,7 @@ function renderIngest(){
       <div class="sg-sub" id="lgSub"></div>
     </div>
     <div class="ingest-grid">
-      ${ingestColHTML("wordlist","Wordlists","drop .txt / .lst / .dict / .gz — or any file")}
+      ${ingestColHTML("wordlist","Wordlists","drop .txt, .lst, .dict, .gz or any file")}
       ${ingestColHTML("rule","Rules","drop hashcat .rule lists")}
     </div>`;
   ingestWire("wordlist"); ingestWire("rule");
@@ -1832,7 +1832,7 @@ async function refreshCloud(){
   const body = document.getElementById("cloudBody");
   if(!st || !st.enabled){
     note.textContent = "disabled";
-    body.innerHTML = `<tr><td colspan="7" class="dim">Cloud bursting is off — enable it in <code>[cloud]</code> config with one or more pools.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="dim">Cloud bursting is off; enable it in <code>[cloud]</code> config with one or more pools.</td></tr>`;
     return;
   }
   const pools = st.pools || [];
