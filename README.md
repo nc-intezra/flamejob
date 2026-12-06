@@ -34,7 +34,8 @@ plus the multi-tenant, presentation, and cloud work layered on since then. See
   keeps cracked results reachable after a job is cleared, device grouping by
   host, job submit, agent enrollment and deletion, user/key administration, a
   cloud-autoscaler status panel, and selectable themes (Mission Control, Tufte
-  Dense, Workbench, plus classic Dark/Light/OLED).
+  Dense, Workbench, plus classic Dark/Light/OLED) — all WCAG-contrast tuned with
+  focus-visible and reduced-motion support.
 - **Observed-rate job ETAs**, **direct job→agent pinning**, **per-device
   hashrate** in telemetry, and **bulk wordlist/rule ingest** from the dashboard.
 - **TLS end to end** — serve the API and dashboard over HTTPS from an enterprise

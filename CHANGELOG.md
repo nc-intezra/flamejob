@@ -18,6 +18,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connector and the reqwest clients. Closes the FJ-018 gap where the agent could
   only speak plain `ws://`/`http://` and trusted public (webpki) roots only.
 
+### Fixed
+- **Dashboard work regions no longer collapse.** The Jobs/Detail and
+  Submit/Devices regions grew from a zero basis, so for a superadmin at 1080p the
+  full-width Ingest/Agents/Admin panels took the whole viewport and squeezed them
+  to nothing. Both regions now carry a min-height and Ingest/Cloud are capped at
+  30vh like Agents/Admin, so `<main>` scrolls instead. Also resolves undefined
+  `--line`/`--fg`/`--acc` tokens in the custom-args panel and the Directory modal
+  dividers.
+
+### Changed
+- **Dashboard accessibility & polish pass (all six themes).** Dim, status and
+  field-edge colours raised to WCAG 4.5:1 / 3:1; added a `:focus-visible` ring,
+  `:active` and disabled states, 32px header buttons, a reduced-motion fallback,
+  a minimum 11px text size and normal-case labels; progress fills no longer
+  animate width; colour literals consolidated into theme tokens; a page meta
+  description added. Themes and wiring are otherwise unchanged.
+
 ## [2.5.2] - 2026-12-03
 
 ### Fixed
