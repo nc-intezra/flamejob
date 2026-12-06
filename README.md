@@ -9,7 +9,7 @@ project workspace.
 
 ## Status
 
-**2.4.0** — current release. The single-box core (scheduler, keyspace chunking,
+**2.6.0** — current release. The single-box core (scheduler, keyspace chunking,
 ingest/SSE, RBAC), the TUI/web dashboards + GPU/host telemetry, and distributed
 agents (enrollment, WebSocket task protocol, remote runner) are all in place,
 plus the multi-tenant, presentation, and cloud work layered on since then. See
@@ -37,9 +37,11 @@ plus the multi-tenant, presentation, and cloud work layered on since then. See
   Dense, Workbench, plus classic Dark/Light/OLED).
 - **Observed-rate job ETAs**, **direct job→agent pinning**, **per-device
   hashrate** in telemetry, and **bulk wordlist/rule ingest** from the dashboard.
-- **TLS** — serve the API and dashboard over HTTPS from an enterprise certificate
-  natively (including a runtime-togglable :443 listener), or front them with
-  Caddy for automatic Let's Encrypt — see [docs/guides/tls.md](docs/guides/tls.md).
+- **TLS end to end** — serve the API and dashboard over HTTPS from an enterprise
+  certificate natively (including a runtime-togglable :443 listener), or front
+  them with Caddy for automatic Let's Encrypt; worker agents connect over
+  `wss://`, trusting the host's native roots plus an optional `--ca-bundle` for a
+  private/Enterprise CA. See [docs/guides/tls.md](docs/guides/tls.md).
 
 ## Workspace
 
@@ -118,9 +120,12 @@ reports GPU telemetry but leaves fans to the driver.
 
 > Transport note: the agent socket authenticates at the application layer (the
 > agent sends its issued certificate in the WebSocket `Hello`, matched by
-> fingerprint), independent of transport TLS. Terminate transport TLS natively on
-> flamejobd (`[server].tls_cert`/`tls_key`) or at a reverse proxy — see
-> [docs/guides/tls.md](docs/guides/tls.md).
+> fingerprint), independent of transport TLS. For transport, point the agent at
+> an `https://` `--server` and it uses `wss://` automatically, trusting the
+> host's native roots plus an optional `--ca-bundle` (`FJ_AGENT_CA_BUNDLE`) for a
+> private/Enterprise CA — `--insecure-tls` skips verification (lab only).
+> Terminate TLS natively on flamejobd (`[server].tls_cert`/`tls_key`) or at a
+> reverse proxy — see [docs/guides/tls.md](docs/guides/tls.md).
 
 ## Multi-tenant scheduling
 
