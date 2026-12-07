@@ -41,6 +41,12 @@ use crate::state::AppState;
 #[derive(Default)]
 pub struct AgentHub {
     inner: Mutex<HubInner>,
+    /// Signalled whenever a free-eligible-slot event occurs (agent enroll, a
+    /// `Ready` with free slots, a task finish, a disconnect). The scheduler's run
+    /// loop waits on this to drive an event-driven dispatch pass (build plan
+    /// §1.3) instead of one chunk per wall-clock tick; a periodic backstop sleep
+    /// still covers a lost notification or a crash-recovered state.
+    pub dispatch: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -121,6 +127,8 @@ impl AgentHub {
                 max_slots: 0,
             },
         );
+        drop(g);
+        self.dispatch.notify_one(); // a newly-enrolled agent may widen a job
     }
 
     /// Mark an agent gone; fail its in-flight tasks so the scheduler retries.
@@ -148,6 +156,10 @@ impl AgentHub {
                 });
             }
         }
+        drop(g);
+        // A disconnect frees the fleet's capacity assumptions and may require
+        // re-dispatching the orphaned chunks elsewhere.
+        self.dispatch.notify_one();
     }
 
     /// Update an agent's free slots and dispatch any queued work.
@@ -159,6 +171,8 @@ impl AgentHub {
             c.max_slots = c.max_slots.max(slots);
         }
         Self::drain(&mut g);
+        drop(g);
+        self.dispatch.notify_one(); // free slots → fan-out / steady-state draw
     }
 
     /// Flag a connected agent as errored (it reported an `Error` frame).
@@ -269,6 +283,8 @@ impl AgentHub {
             }
         }
         Self::drain(&mut g);
+        drop(g);
+        self.dispatch.notify_one(); // a finished chunk frees a slot (steady state)
     }
 
     async fn cancel_task(&self, task_id: Uuid) {

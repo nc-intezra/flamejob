@@ -76,6 +76,8 @@ pub fn merge_config(
             .unwrap_or_else(|| parent.extra_args.clone()),
         custom_raw: ov.custom_raw.clone().or_else(|| parent.custom_raw.clone()),
         arg_mode: ov.arg_mode.unwrap_or(parent.arg_mode),
+        // A re-run inherits the parent's fan-out policy (no override field).
+        fanout: parent.fanout,
     };
     (cfg, attack_mode)
 }
@@ -524,7 +526,7 @@ pub fn order_ancestry(start: Uuid, parent_of: &HashMap<Uuid, Option<Uuid>>) -> V
 #[cfg(test)]
 mod rerun_tests {
     use super::*;
-    use flamejob_api::{ArgMode, JobConfig};
+    use flamejob_api::{ArgMode, FanoutMode, JobConfig};
     use uuid::Uuid;
 
     // ---- SplitMix64: deterministic, dependency-free PRNG for property tests ----
@@ -557,6 +559,7 @@ mod rerun_tests {
             extra_args: extra.iter().map(|s| s.to_string()).collect(),
             custom_raw: None,
             arg_mode: ArgMode::Structured,
+            fanout: FanoutMode::Spread,
         }
     }
 
@@ -576,6 +579,7 @@ mod rerun_tests {
             extra_args: vec!["-O".into()],
             custom_raw: None,
             arg_mode: ArgMode::SemiCustom,
+            fanout: FanoutMode::Spread,
         };
         let (cfg, am) = merge_config(&parent, 3, &RerunOverrides::default());
         assert_eq!(am, 3);
@@ -641,6 +645,7 @@ mod rerun_tests {
                 },
                 custom_raw: None,
                 arg_mode: ArgMode::Structured,
+                fanout: FanoutMode::Spread,
             };
             let pam = (rng.below(8)) as i16;
 

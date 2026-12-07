@@ -536,6 +536,10 @@ async fn submit_job_core(
                 extra_args: parsed.extra_args,
                 custom_raw: Some(raw),
                 arg_mode: ArgMode::FullCustom,
+                // Fan-out is scheduling policy, not part of the typed command —
+                // carry the submitted/inherited value through the full-custom
+                // rebuild (default Spread).
+                fanout: config.fanout,
             };
             let json =
                 serde_json::to_value(&cfg).map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -615,6 +619,9 @@ async fn submit_job_core(
         job_id: id,
         state: JobState::Queued,
     });
+    // Wake the scheduler so fan-out at t=0 fires promptly instead of waiting for
+    // the next backstop tick (v2.7.0 Phase 2).
+    state.agents.dispatch.notify_one();
     let view = JobView {
         id,
         name,
@@ -907,6 +914,7 @@ async fn job_lineage(
                     extra_args: vec![],
                     custom_raw: None,
                     arg_mode: ArgMode::Structured,
+                    fanout: FanoutMode::Spread,
                 });
             let searched = cfg
                 .mask
