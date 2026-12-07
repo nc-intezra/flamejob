@@ -61,6 +61,28 @@ pub enum FanoutMode {
     Single,
 }
 
+/// Per-job elastic cloud-burst policy (v2.7.0 Phase 3). Set by `POST
+/// /jobs/{id}/scale` with a `burst` block and folded into the job's `config`
+/// JSON (serde-default `None` ⇒ no burst, which is every existing and new job).
+/// Its presence is the job-scoped demand term the cloud autoscaler folds into
+/// the pure planner; the lifecycle is job-bound (the term drops to zero once the
+/// job drains or crosses the `SHIELD_FRAC` near-completion shield). No field
+/// selects an agent — attribution is emergent via fair-share, and eligibility
+/// (incl. the sensitive-hashlist gate) is re-derived server-side.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct JobBurstPolicy {
+    /// The cloud-backed agent pool to burst onto (a configured `[[cloud.pools]]`
+    /// agent pool). Validated at scale time; the server never trusts it to pick
+    /// an agent, only to size demand against that pool.
+    pub pool_id: Uuid,
+    /// Per-job instance cap: the job's reservoir demand is clamped to this many
+    /// cloud instances (the first of the two cost ceilings).
+    pub max_instances: i64,
+    /// Per-job spend ceiling in whole currency units (e.g. USD): the second cost
+    /// ceiling, enforced alongside the per-pool `max`. `0` ⇒ no budget (no burst).
+    pub max_spend: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobConfig {
     pub wordlist_file_id: Option<Uuid>,
@@ -86,6 +108,10 @@ pub struct JobConfig {
     /// time behaviour.
     #[serde(default)]
     pub fanout: FanoutMode,
+    /// Active elastic cloud-burst policy (v2.7.0 Phase 3), or `None` (the default
+    /// for every existing and new job). Set via `POST /jobs/{id}/scale`.
+    #[serde(default)]
+    pub burst: Option<JobBurstPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -562,6 +588,39 @@ pub struct PreemptRequest {
     pub force: bool,
 }
 
+/// Scale a running job (v2.7.0 Phase 3): widen it onto more local capacity
+/// and/or burst it onto a cloud pool. Intent only — no field names an agent; the
+/// server re-derives eligibility (incl. the sensitive-hashlist gate) and sizes
+/// demand itself. `add_local` is gated `ManageScheduling`; a `burst` block
+/// additionally requires `ManageCloud`. Audited (`job.scale`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct ScaleRequest {
+    /// Nudge the job into the free-eligible-slot draw more aggressively (fair-
+    /// share still governs; newly-free agents draw from its reservoir, and a dry
+    /// reservoir falls back to the Phase-2 speculative tail re-slice).
+    #[serde(default)]
+    pub add_local: Option<bool>,
+    /// Enroll (or update) an elastic cloud burst for this job. `None` leaves any
+    /// existing burst untouched; send a block to set it, or `max_spend = 0` /
+    /// `max_instances = 0` to effectively disable it.
+    #[serde(default)]
+    pub burst: Option<JobBurstPolicy>,
+    /// Audit note (who/what/why).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Result of `POST /jobs/{id}/scale`: what the server applied, echoed back for
+/// the UI and the audit trail. No agent is ever named.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScaleResponse {
+    pub job_id: Uuid,
+    /// Whether a local-widen nudge was fired this call.
+    pub widened_local: bool,
+    /// The burst policy now in effect for the job (`None` if none / cleared).
+    pub burst: Option<JobBurstPolicy>,
+}
+
 /// Re-run / extend an existing job (v2.7.0 Phase 1). Every field overrides the
 /// corresponding part of the PARENT job's persisted config; omitted fields are
 /// inherited. No field selects where the clone runs — the server re-derives
@@ -794,6 +853,7 @@ impl Event {
         MeResponse,
         ArgMode,
         FanoutMode,
+        JobBurstPolicy,
         JobConfig,
         JobCreate,
         ArgValidateRequest,
@@ -830,6 +890,8 @@ impl Event {
         GroupQuotaEntry,
         PriorityOverrideRequest,
         PreemptRequest,
+        ScaleRequest,
+        ScaleResponse,
         RerunRequest,
         RerunResponse,
         LineageEntry,

@@ -78,6 +78,9 @@ pub fn merge_config(
         arg_mode: ov.arg_mode.unwrap_or(parent.arg_mode),
         // A re-run inherits the parent's fan-out policy (no override field).
         fanout: parent.fanout,
+        // A clone is a fresh job with its own keyspace; burst is a runtime
+        // scaling decision, never inherited into a new submit.
+        burst: None,
     };
     (cfg, attack_mode)
 }
@@ -560,6 +563,7 @@ mod rerun_tests {
             custom_raw: None,
             arg_mode: ArgMode::Structured,
             fanout: FanoutMode::Spread,
+            burst: None,
         }
     }
 
@@ -580,6 +584,7 @@ mod rerun_tests {
             custom_raw: None,
             arg_mode: ArgMode::SemiCustom,
             fanout: FanoutMode::Spread,
+            burst: None,
         };
         let (cfg, am) = merge_config(&parent, 3, &RerunOverrides::default());
         assert_eq!(am, 3);
@@ -646,6 +651,7 @@ mod rerun_tests {
                 custom_raw: None,
                 arg_mode: ArgMode::Structured,
                 fanout: FanoutMode::Spread,
+                burst: None,
             };
             let pam = (rng.below(8)) as i16;
 

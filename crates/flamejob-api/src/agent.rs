@@ -119,6 +119,14 @@ pub enum AgentMsg {
         cert_pem: String,
         #[serde(default)]
         os: String,
+        /// Launch-time cloud correlation token (v2.7.0 Phase 3). A cloud-burst
+        /// instance echoes the single-use token it was booted with so the server
+        /// can tie this now-enrolled agent to its durable `cloud_instances` row —
+        /// enabling a termination to target a provably-idle, correlated instance.
+        /// Additive + optional: on-prem and pre-Phase-3 agents omit it and the
+        /// handshake is unchanged (protocol backward-tolerant, IF-02).
+        #[serde(default)]
+        instance_token: Option<String>,
     },
     /// Advertise free capacity (number of tasks the agent can accept).
     Ready { slots: u32 },

@@ -139,6 +139,7 @@ pub fn router(state: AppState) -> Router {
             post(crate::preempt::set_priority_override),
         )
         .route("/jobs/:id/preempt", post(crate::preempt::preempt_job))
+        .route("/jobs/:id/scale", post(crate::preempt::scale_job))
         .route("/hashlists", get(list_hashlists).post(create_hashlist))
         .route("/hashlists/:id/cracked", get(list_cracked))
         .route("/hashlists/:id/hashes", post(import_hashes))
@@ -540,6 +541,9 @@ async fn submit_job_core(
                 // carry the submitted/inherited value through the full-custom
                 // rebuild (default Spread).
                 fanout: config.fanout,
+                // Burst is runtime scaling policy, likewise not in the typed
+                // command; carry the submitted value through (default None).
+                burst: config.burst,
             };
             let json =
                 serde_json::to_value(&cfg).map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -915,6 +919,7 @@ async fn job_lineage(
                     custom_raw: None,
                     arg_mode: ArgMode::Structured,
                     fanout: FanoutMode::Spread,
+                    burst: None,
                 });
             let searched = cfg
                 .mask

@@ -35,6 +35,13 @@ pub struct Inner {
     /// Latest per-pool snapshot written by the cloud burst autoscaler each tick,
     /// read by `GET /cloud/status`. Empty when the autoscaler is disabled.
     pub cloud_status: RwLock<Vec<CloudPoolStatusView>>,
+    /// Per-cloud-pool job-scoped burst demand (v2.7.0 Phase 3), in instance
+    /// units, keyed by the cloud pool's agent-pool id. Published by the scheduler
+    /// (which owns each job's keyspace `K` and reservoir) and folded into the
+    /// pure planner by the cloud scaler. Empty ⇒ no active job burst. This is the
+    /// one-way hand-off of the frozen `reservoir::remaining_chunks` demand signal
+    /// from where `K` lives to where instances are launched.
+    pub burst_demand: RwLock<std::collections::HashMap<uuid::Uuid, i64>>,
 }
 
 impl AppState {
@@ -60,6 +67,7 @@ impl AppState {
             tls_reload,
             tls_listening: Arc::new(AtomicBool::new(false)),
             cloud_status: RwLock::new(Vec::new()),
+            burst_demand: RwLock::new(std::collections::HashMap::new()),
         })))
     }
 }

@@ -245,6 +245,11 @@ impl Scheduler {
         self.resume_preempted_jobs().await;
         self.promote_queued_jobs().await?;
         self.fill_fleet().await;
+        // Publish per-cloud-pool job-scoped burst demand for the cloud scaler to
+        // fold into the pure planner (v2.7.0 Phase 3). Read-only w.r.t. dispatch:
+        // it computes `reservoir.remaining_chunks` (K lives here) and writes a
+        // shared map; it never changes a placement, so fairness is untouched.
+        self.publish_burst_demand().await;
 
         self.refresh_metrics().await;
         Ok(())
@@ -619,6 +624,127 @@ impl Scheduler {
         for a in assignments {
             self.execute_assignment(a).await;
         }
+    }
+
+    /// Publish per-cloud-pool job-scoped burst demand (v2.7.0 Phase 3).
+    ///
+    /// For every running job carrying an active `config.burst` policy whose target
+    /// is a configured cloud pool, compute the frozen `reservoir.remaining_chunks`
+    /// demand signal (K lives here, in the in-memory `inputs`), apply every pure
+    /// guard — the double-count subtraction of the job's own pending chunks, the
+    /// per-job `max_instances` cap, the per-job `max_spend` cap, the sensitive-
+    /// hashlist un-burstable gate, and the `SHIELD_FRAC` near-completion shield
+    /// (job-bound lifecycle) — and sum the result per cloud pool. The cloud scaler
+    /// reads the published map and folds it into `cloud::plan::plan_with_burst`.
+    async fn publish_burst_demand(&self) {
+        use std::collections::HashMap as Map;
+        let pools = &self.state.cfg.cloud.pools;
+        // Nothing to do when no cloud pools are configured.
+        if pools.is_empty() {
+            let mut d = self.state.burst_demand.write().await;
+            if !d.is_empty() {
+                d.clear();
+            }
+            return;
+        }
+
+        // Map each configured cloud pool's agent-pool name → its id + the sizing
+        // inputs for the spend cap (gpus/instance, min lifetime, price/hr).
+        let mut cloud_by_pool_id: Map<Uuid, (u64, u64, f64)> = Map::new();
+        for p in pools {
+            if let Ok(Some(pid)) =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM agent_pools WHERE name = $1")
+                    .bind(&p.agent_pool)
+                    .fetch_optional(&self.state.db)
+                    .await
+            {
+                cloud_by_pool_id.insert(
+                    pid,
+                    (
+                        p.gpus_per_instance.max(1) as u64,
+                        p.min_lifetime_secs,
+                        p.usd_per_hour,
+                    ),
+                );
+            }
+        }
+        if cloud_by_pool_id.is_empty() {
+            let mut d = self.state.burst_demand.write().await;
+            d.clear();
+            return;
+        }
+
+        // Running jobs that carry a burst policy, with their hashlist sensitivity.
+        let rows: Vec<(Uuid, serde_json::Value, bool)> = sqlx::query_as(
+            "SELECT j.id, j.config, h.sensitive FROM jobs j \
+             JOIN hashlists h ON h.id = j.hashlist_id WHERE j.state = 'running'",
+        )
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap_or_default();
+
+        let mut demand: Map<Uuid, i64> = Map::new();
+        for (job_id, cfg_json, sensitive) in rows {
+            let Ok(cfg) = serde_json::from_value::<JobConfig>(cfg_json) else {
+                continue;
+            };
+            let Some(burst) = cfg.burst else { continue };
+            let Some(&(gpus_per_instance, min_lifetime_secs, usd_per_hour)) =
+                cloud_by_pool_id.get(&burst.pool_id)
+            else {
+                continue; // burst target is not a (current) cloud pool
+            };
+
+            // K from the in-memory inputs; skip a job whose inputs aren't ready.
+            let Some((total_keyspace, _fanout)) = self.job_sizing(job_id).await else {
+                continue;
+            };
+            let reservoir = self.reservoir_for(job_id, total_keyspace).await;
+            // Near-completion shield: a job-bound burst ends at SHIELD_FRAC.
+            if reservoir.searched_fraction() >= SHIELD_FRAC {
+                continue;
+            }
+            let rate = self.rate_estimate_for(job_id).await;
+            let clen = crate::reservoir::chunk_len(
+                rate,
+                self.target_secs,
+                self.t_pmin_len,
+                self.t_pmax_len,
+            );
+            let g = gpus_per_instance.max(1);
+            // Reservoir demand in instance units (ceil-divide chunks by GPUs/inst).
+            let chunks = reservoir.remaining_chunks(clen);
+            let reservoir_instances = crate::reservoir::ceil_div(chunks, g);
+
+            // The job's own pending chunks already counted in the pool aggregate,
+            // in instance units — the double-count guard.
+            let pending_chunks: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM tasks WHERE job_id = $1 AND state = 'pending'",
+            )
+            .bind(job_id)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap_or(0);
+            let pending_instances = (pending_chunks + g as i64 - 1) / g as i64;
+
+            let spend_cap = crate::cloud::plan::spend_cap_instances(
+                burst.max_spend,
+                usd_per_hour,
+                min_lifetime_secs,
+            );
+            let want = crate::cloud::plan::job_burst_instances(
+                reservoir_instances,
+                pending_instances,
+                burst.max_instances,
+                spend_cap,
+                sensitive,
+            );
+            if want > 0 {
+                *demand.entry(burst.pool_id).or_insert(0) += want;
+            }
+        }
+
+        *self.state.burst_demand.write().await = demand;
     }
 
     /// Read the job's `tasks` rows and reconstruct its in-memory `Reservoir` (the
