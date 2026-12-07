@@ -50,6 +50,8 @@ impl Modify for SecurityAddon {
         crate::routes::clear_finished_jobs,
         crate::routes::list_job_history,
         crate::routes::get_job,
+        crate::routes::rerun_job,
+        crate::routes::job_lineage,
         crate::routes::patch_job,
         crate::routes::list_job_tasks,
         crate::routes::pause_job,

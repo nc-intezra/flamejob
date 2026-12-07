@@ -14,6 +14,7 @@ mod openapi;
 mod pki;
 mod pools;
 mod preempt;
+mod rerun_prefill;
 mod routes;
 mod scheduler;
 mod settings;

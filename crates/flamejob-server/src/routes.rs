@@ -1,3 +1,4 @@
+use crate::rerun_prefill::{self, AvailableResources, ExtendStyle, RerunOverrides};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -126,6 +127,8 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/clear", post(clear_finished_jobs))
         .route("/jobs/history", get(list_job_history))
         .route("/jobs/:id", get(get_job).patch(patch_job))
+        .route("/jobs/:id/rerun", post(rerun_job))
+        .route("/jobs/:id/lineage", get(job_lineage))
         .route("/jobs/:id/tasks", get(list_job_tasks))
         .route("/jobs/:id/pause", post(pause_job))
         .route("/jobs/:id/resume", post(resume_job))
@@ -433,23 +436,56 @@ async fn create_job(
     Json(body): Json<JobCreate>,
 ) -> Result<(StatusCode, Json<JobView>), AppError> {
     auth.require(Capability::SubmitJobs)?;
-    // Resolve the job's argument config authoritatively on the server. The
-    // free-form hashcat channel is appended verbatim to the hashcat argv on the
-    // runner (flamejob-runner::build_args); unchecked, a SubmitJobs client could
-    // override flamejob-managed flags or point hashcat at arbitrary agent files
-    // (security-audit finding FJ-004), so this runs on EVERY submission — UI or
-    // raw API — as the authoritative trust boundary.
-    //
-    // In full-custom mode the typed command (`custom_raw`) is the source of
-    // truth: it is parsed here, its resource NAMES resolved to ingested file
-    // ids, and `-m` checked against the selected hashlist — the client-sent
-    // structured fields and `attack_mode` are ignored. In structured /
-    // semi-custom mode the structured fields stand and `extra_args` is
-    // allowlist-validated.
-    let (effective_attack_mode, config) = match body.config.arg_mode {
+    // A fresh submit is a re-run with no parent / lineage. The authoritative
+    // trust boundary, eligibility derivation, submit quota and INSERT all live in
+    // `submit_job_core`, shared verbatim with `POST /jobs/{id}/rerun`.
+    submit_job_core(
+        &state,
+        &auth,
+        body.name,
+        body.hashlist_id,
+        body.attack_mode,
+        body.config,
+        body.priority,
+        None, // not a re-run: no parent / lineage
+    )
+    .await
+}
+
+/// The authoritative submit core, shared by `POST /jobs` and
+/// `POST /jobs/{id}/rerun`.
+///
+/// Resolves the job's argument config authoritatively on the server. The
+/// free-form hashcat channel is appended verbatim to the hashcat argv on the
+/// runner (flamejob-runner::build_args); unchecked, a SubmitJobs client could
+/// override flamejob-managed flags or point hashcat at arbitrary agent files
+/// (security-audit finding FJ-004), so this runs on EVERY submission — UI, raw
+/// API or re-run — as the authoritative trust boundary.
+///
+/// In full-custom mode the typed command (`custom_raw`) is the source of truth:
+/// it is parsed here, its resource NAMES resolved to ingested file ids, and `-m`
+/// checked against the selected hashlist — the client-sent structured fields and
+/// `attack_mode` are ignored. In structured / semi-custom mode the structured
+/// fields stand and `extra_args` is allowlist-validated.
+///
+/// Then re-derives pool eligibility from the submitter's groups (never a client
+/// field), enforces the group submit quota (429), inserts the job (optionally
+/// with lineage columns, migration 0014), publishes, and returns the JobView.
+/// The caller has ALREADY checked `SubmitJobs`.
+#[allow(clippy::too_many_arguments)]
+async fn submit_job_core(
+    state: &AppState,
+    auth: &AuthUser,
+    name: String,
+    hashlist_id: Uuid,
+    attack_mode: i16,
+    config: JobConfig,
+    priority: Option<i32>,
+    lineage: Option<(Uuid, &str)>, // (parent_job_id, lineage_kind)
+) -> Result<(StatusCode, Json<JobView>), AppError> {
+    let (effective_attack_mode, config_json) = match config.arg_mode {
         ArgMode::FullCustom => {
-            let raw = body
-                .config
+            let raw = config
                 .custom_raw
                 .clone()
                 .filter(|s| !s.trim().is_empty())
@@ -467,7 +503,7 @@ async fn create_job(
             if let Some(ht) = parsed.hash_type {
                 let hlt: Option<i32> =
                     sqlx::query_scalar("SELECT hash_type FROM hashlists WHERE id = $1")
-                        .bind(body.hashlist_id)
+                        .bind(hashlist_id)
                         .fetch_optional(&state.db)
                         .await?;
                 match hlt {
@@ -506,28 +542,26 @@ async fn create_job(
             (attack_mode, json)
         }
         _ => {
-            let report = crate::hcargs::validate(
-                &body.config.extra_args,
-                &crate::hcargs::Ctx {
-                    attack_mode: body.attack_mode,
-                },
-            );
+            let report =
+                crate::hcargs::validate(&config.extra_args, &crate::hcargs::Ctx { attack_mode });
             if !report.ok {
                 return Err(AppError::BadRequest(report.error_summary()));
             }
-            let json = serde_json::to_value(&body.config)
-                .map_err(|e| AppError::BadRequest(e.to_string()))?;
-            (body.attack_mode, json)
+            let json =
+                serde_json::to_value(&config).map_err(|e| AppError::BadRequest(e.to_string()))?;
+            (attack_mode, json)
         }
     };
     let id = Uuid::new_v4();
-    let priority = body.priority.unwrap_or(100);
+    let priority = priority.unwrap_or(100);
     // Server-derived pool eligibility (v2.0): from the owner's verified cached
     // group SIDs, never a client field. Rejects a directory user with no granted
     // pool once pools exist; unrestricted for local users / no-pools deployments.
+    // (The same call, so a re-run inherits the SAME 403 no-authorized-agents path.)
     let (owner_group_sid, eligible_pool_ids) =
-        crate::pools::compute_eligibility(&state, auth.id).await?;
-    // Per-group submit backpressure (PR3): cap a group's queued+running jobs.
+        crate::pools::compute_eligibility(state, auth.id).await?;
+    // Per-group submit backpressure (PR3): cap a group's queued+running jobs. A
+    // re-run counts against the owner's quota exactly like a fresh submit.
     if let Some(g) = &owner_group_sid {
         let max: Option<Option<i32>> =
             sqlx::query_scalar("SELECT max_submit_jobs FROM group_quota WHERE group_sid = $1")
@@ -549,24 +583,31 @@ async fn create_job(
             }
         }
     }
+    // INSERT — with lineage columns when this is a re-run (migration 0014).
+    let (parent_id, lineage_kind) = match lineage {
+        Some((p, k)) => (Some(p), Some(k.to_string())),
+        None => (None, None),
+    };
     sqlx::query(
         "INSERT INTO jobs (id, name, owner_user_id, hashlist_id, attack_mode, config, priority, \
-                           owner_group_sid, eligible_pool_ids) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                           owner_group_sid, eligible_pool_ids, parent_job_id, lineage_kind) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
-    .bind(&body.name)
+    .bind(&name)
     .bind(auth.id)
-    .bind(body.hashlist_id)
+    .bind(hashlist_id)
     .bind(effective_attack_mode)
-    .bind(config)
+    .bind(config_json)
     .bind(priority)
     .bind(&owner_group_sid)
     .bind(&eligible_pool_ids)
+    .bind(parent_id)
+    .bind(&lineage_kind)
     .execute(&state.db)
     .await?;
     let total: i32 = sqlx::query_scalar("SELECT total FROM hashlists WHERE id = $1")
-        .bind(body.hashlist_id)
+        .bind(hashlist_id)
         .fetch_optional(&state.db)
         .await?
         .unwrap_or(0);
@@ -576,8 +617,8 @@ async fn create_job(
     });
     let view = JobView {
         id,
-        name: body.name,
-        hashlist_id: body.hashlist_id,
+        name,
+        hashlist_id,
         state: JobState::Queued,
         priority,
         priority_override: None,
@@ -591,8 +632,325 @@ async fn create_job(
         pinned_agent_id: None,
         pinned_agent: None,
         running_agents: Vec::new(),
+        parent_job_id: parent_id,
     };
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Default custom-charset cardinalities for the preview when the job defined none
+/// (so a mask using `?1..?4` without a definition reports an indeterminate K).
+const NO_CUSTOM_CARDS: [u64; 4] = [0, 0, 0, 0];
+
+#[utoipa::path(
+    post, path = "/jobs/{id}/rerun", tag = "jobs", security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "Parent job id")),
+    request_body = RerunRequest,
+    responses(
+        (status = 201, body = RerunResponse, description = "Clone created"),
+        (status = 200, body = RerunResponse, description = "Preview only (no job created)"),
+        (status = 400, description = "Bad override (e.g. mode escalation missing a resource)"),
+        (status = 403, description = "Missing SubmitJobs, or no authorized agent pools"),
+        (status = 404, description = "Parent job not found"),
+        (status = 429, description = "Group submit quota reached")
+    )
+)]
+async fn rerun_job(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(parent_id): Path<Uuid>,
+    Json(body): Json<RerunRequest>,
+) -> Result<(StatusCode, Json<RerunResponse>), AppError> {
+    // A re-run IS a submit.
+    auth.require(Capability::SubmitJobs)?;
+
+    // --- Load the parent job's persisted config + attack_mode + hashlist/name ----
+    let row: Option<(serde_json::Value, i16, Uuid, String, i32)> = sqlx::query_as(
+        "SELECT j.config, j.attack_mode, j.hashlist_id, j.name, h.hash_type \
+         FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id WHERE j.id = $1",
+    )
+    .bind(parent_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (parent_cfg_json, parent_attack_mode, hashlist_id, parent_name, hash_type) =
+        row.ok_or_else(|| AppError::NotFound("parent job not found".into()))?;
+    let parent_cfg: JobConfig = serde_json::from_value(parent_cfg_json)
+        .map_err(|e| AppError::Internal(format!("corrupt parent config: {e}")))?;
+
+    // --- Merge overrides (pure) --------------------------------------------------
+    let ov = RerunOverrides {
+        attack_mode: body.attack_mode,
+        mask: body.mask.clone(),
+        arg_mode: body.arg_mode,
+        custom_raw: body.custom_raw.clone(),
+        wordlist_file_id2: body.wordlist_file_id2,
+        extra_args: body.extra_args.clone(),
+    };
+    let (mut cfg, attack_mode) = rerun_prefill::merge_config(&parent_cfg, parent_attack_mode, &ov);
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut provenance: Option<String> = None;
+    let mut new_keyspace_preview: Option<String> = None;
+
+    // --- Anti-redundancy transform (pure); only when extend_to_len is set and the
+    //     caller did NOT give an explicit mask override, and we are NOT full-custom
+    //     (full-custom carries the mask inside custom_raw, which the operator edits).
+    if let Some(new_len) = body.extend_to_len {
+        if body.mask.is_none() && cfg.arg_mode != ArgMode::FullCustom {
+            let parent_mask = parent_cfg
+                .mask
+                .as_deref()
+                .ok_or_else(|| AppError::BadRequest("parent job has no mask to extend".into()))?;
+            let style = if body.extend_increment {
+                ExtendStyle::IncrementFrom
+            } else {
+                ExtendStyle::LengthOnly
+            };
+            let prev = rerun_prefill::plan_length_extension(
+                parent_mask,
+                new_len,
+                style,
+                &NO_CUSTOM_CARDS,
+                &format!("#{parent_id}"),
+            )
+            .map_err(AppError::BadRequest)?;
+            // Apply the plan to the clone's config.
+            match &prev.plan {
+                rerun_prefill::AntiRedundancyPlan::LengthOnlyMask { mask, extra_args }
+                | rerun_prefill::AntiRedundancyPlan::IncrementFrom {
+                    mask, extra_args, ..
+                } => {
+                    cfg.mask = Some(mask.clone());
+                    cfg.extra_args.extend(extra_args.iter().cloned());
+                }
+            }
+            provenance = Some(prev.provenance);
+            new_keyspace_preview = prev.new_keyspace.map(|k| k.to_string());
+        }
+    }
+    // If no transform ran but we can preview the (possibly overridden) mask's K:
+    if new_keyspace_preview.is_none() {
+        if let Some(m) = &cfg.mask {
+            new_keyspace_preview =
+                rerun_prefill::mask_keyspace(m, &NO_CUSTOM_CARDS).map(|k| k.to_string());
+        }
+    }
+
+    // --- Mode-escalation arity precondition (pure) → 400 ------------------------
+    if body.attack_mode.is_some() && attack_mode != parent_attack_mode {
+        let avail = AvailableResources {
+            has_wordlist1: cfg.wordlist_file_id.is_some(),
+            has_wordlist2: cfg.wordlist_file_id2.is_some(),
+            has_mask: cfg.mask.as_deref().map(|m| !m.is_empty()).unwrap_or(false),
+        };
+        rerun_prefill::check_mode_escalation(attack_mode, avail).map_err(AppError::BadRequest)?;
+        // Re-order positionals for the new mode (single source of truth), so the
+        // ordering stays single-sourced with the runner/control plane.
+        let _ = flamejob_core::order_positionals(
+            attack_mode,
+            cfg.wordlist_file_id.map(|id| id.to_string()),
+            cfg.wordlist_file_id2.map(|id| id.to_string()),
+            cfg.mask.clone(),
+        );
+    }
+
+    // --- `-O` candidate-length cap warning (pure; never blocks) -----------------
+    let optimized = cfg
+        .extra_args
+        .iter()
+        .any(|a| a == "-O" || a == "--optimized-kernel-enable");
+    if let Some(w) = rerun_prefill::optimized_cap_warning(
+        attack_mode,
+        cfg.mask.as_deref(),
+        optimized,
+        Some(hash_type),
+    ) {
+        warnings.push(w);
+    }
+
+    let effective_mask = cfg.mask.clone();
+
+    // --- Preview short-circuit (no job created) ---------------------------------
+    if body.preview {
+        return Ok((
+            StatusCode::OK,
+            Json(RerunResponse {
+                job: None,
+                effective_mask,
+                new_keyspace_preview,
+                provenance,
+                warnings,
+            }),
+        ));
+    }
+
+    // --- Create via the shared submit core (429/403/quota/trust-boundary reused) -
+    let name = body
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{parent_name} (re-run)"));
+    let lineage_kind = if body.extend_to_len.is_some() {
+        "extend"
+    } else {
+        "rerun"
+    };
+    let (_code, Json(job)) = submit_job_core(
+        &state,
+        &auth,
+        name,
+        hashlist_id,
+        attack_mode,
+        cfg,
+        None, // default priority
+        Some((parent_id, lineage_kind)),
+    )
+    .await?;
+
+    // Audit the privileged mutation (who / what / parent → child / reason).
+    let _ = sqlx::query(
+        "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+         VALUES ($1, 'job.rerun', 'job', $2, 'ok', $3)",
+    )
+    .bind(auth.id)
+    .bind(job.id.to_string())
+    .bind(serde_json::json!({
+        "parent_job_id": parent_id.to_string(),
+        "lineage_kind": lineage_kind,
+        "reason": body.reason.as_deref().unwrap_or(""),
+    }))
+    .execute(&state.db)
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RerunResponse {
+            job: Some(job),
+            effective_mask,
+            new_keyspace_preview,
+            provenance,
+            warnings,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    get, path = "/jobs/{id}/lineage", tag = "jobs", security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "Job id")),
+    responses(
+        (status = 200, body = LineageView),
+        (status = 403, description = "Missing ViewJobs"),
+        (status = 404, description = "Job not found")
+    )
+)]
+async fn job_lineage(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<LineageView>, AppError> {
+    auth.require(Capability::ViewJobs)?;
+
+    // Confirm the job exists (404 otherwise).
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    exists.ok_or_else(|| AppError::NotFound("job not found".into()))?;
+
+    // Walk the parent chain with a recursive CTE (bounded; FK keeps it acyclic).
+    // Each row carries the fields we summarise; ordering is handled by the pure
+    // `order_ancestry` helper so the walk logic is unit-tested without Postgres.
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        i16,
+        serde_json::Value,
+        Option<Uuid>,
+        Option<String>,
+        i32,
+    )> = sqlx::query_as(
+        "WITH RECURSIVE chain AS ( \
+               SELECT j.id, j.name, j.attack_mode, j.config, j.parent_job_id, j.lineage_kind, \
+                      h.hash_type \
+                 FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id WHERE j.id = $1 \
+               UNION ALL \
+               SELECT j.id, j.name, j.attack_mode, j.config, j.parent_job_id, j.lineage_kind, \
+                      h.hash_type \
+                 FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id \
+                 JOIN chain c ON j.id = c.parent_job_id \
+             ) SELECT id, name, attack_mode, config, parent_job_id, lineage_kind, hash_type \
+               FROM chain",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // Index rows and derive the ordered ancestry (pure).
+    use std::collections::HashMap;
+    let mut by_id: HashMap<Uuid, _> = HashMap::new();
+    let mut parent_of: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+    for r in rows {
+        parent_of.insert(r.0, r.4);
+        by_id.insert(r.0, r);
+    }
+    let order = rerun_prefill::order_ancestry(id, &parent_of);
+
+    let ancestry = order
+        .into_iter()
+        .filter_map(|aid| by_id.get(&aid))
+        .map(|(aid, name, am, cfg_json, parent, kind, _ht)| {
+            let cfg: JobConfig =
+                serde_json::from_value(cfg_json.clone()).unwrap_or_else(|_| JobConfig {
+                    wordlist_file_id: None,
+                    wordlist_file_id2: None,
+                    rule_file_ids: vec![],
+                    mask: None,
+                    extra_args: vec![],
+                    custom_raw: None,
+                    arg_mode: ArgMode::Structured,
+                });
+            let searched = cfg
+                .mask
+                .as_deref()
+                .and_then(|m| rerun_prefill::mask_keyspace(m, &NO_CUSTOM_CARDS))
+                .map(|k| k.to_string());
+            let config_summary = summarize_config(&cfg, *am);
+            LineageEntry {
+                id: *aid,
+                name: name.clone(),
+                attack_mode: *am,
+                config_summary,
+                searched_keyspace: searched,
+                parent_job_id: *parent,
+                lineage_kind: kind.clone(),
+            }
+        })
+        .collect();
+
+    Ok(Json(LineageView {
+        job_id: id,
+        ancestry,
+    }))
+}
+
+/// A one-line key-config summary for the lineage view.
+fn summarize_config(cfg: &JobConfig, attack_mode: i16) -> String {
+    let mut parts = vec![format!("-a {attack_mode}")];
+    if let Some(m) = &cfg.mask {
+        parts.push(format!("mask={m}"));
+    }
+    if cfg.wordlist_file_id.is_some() {
+        parts.push("wordlist".into());
+    }
+    if cfg.wordlist_file_id2.is_some() {
+        parts.push("wordlist2".into());
+    }
+    if !cfg.rule_file_ids.is_empty() {
+        parts.push(format!("{} rule(s)", cfg.rule_file_ids.len()));
+    }
+    if !cfg.extra_args.is_empty() {
+        parts.push(format!("+{} tuning flag(s)", cfg.extra_args.len()));
+    }
+    parts.join(" ")
 }
 
 /// Outcome of resolving a typed resource reference to an ingested file.
@@ -1795,7 +2153,8 @@ const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text, j.p
         ELSE t.progress*GREATEST(t.keyspace_len,1)::float8 END) \
         / NULLIF(SUM(GREATEST(t.keyspace_len,1)),0) FROM tasks t WHERE t.job_id=j.id),0)::float8 AS progress, \
     COALESCE((SELECT SUM(speed) FROM tasks t WHERE t.job_id=j.id AND t.state='running'),0)::int8 AS speed, \
-    h.cracked, h.total, j.pinned_agent_id, ap.name, j.priority_override, j.preempt_state \
+    h.cracked, h.total, j.pinned_agent_id, ap.name, j.priority_override, j.preempt_state, \
+    j.parent_job_id \
     FROM jobs j JOIN hashlists h ON h.id=j.hashlist_id \
     LEFT JOIN agents ap ON ap.id=j.pinned_agent_id";
 
@@ -1815,6 +2174,7 @@ type JobAgg = (
     Option<String>,
     Option<i32>,
     Option<String>,
+    Option<Uuid>,
 );
 
 fn job_view(r: JobAgg) -> JobView {
@@ -1836,6 +2196,7 @@ fn job_view(r: JobAgg) -> JobView {
         pinned_agent: r.12,
         // Filled in by the handler from the live agent hub (see running_agents).
         running_agents: Vec::new(),
+        parent_job_id: r.15,
     }
 }
 

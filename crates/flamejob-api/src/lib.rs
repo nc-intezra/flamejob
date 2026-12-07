@@ -189,6 +189,11 @@ pub struct JobView {
     /// chunks — for showing where a job is executing.
     #[serde(default)]
     pub running_agents: Vec<String>,
+    /// The job this one was cloned from via re-run/extend (v2.7.0 Phase 1); null
+    /// for an original submit. Lets the queue row badge "re-run of #N" without a
+    /// second fetch (full lineage is served by `GET /jobs/{id}/lineage`).
+    #[serde(default)]
+    pub parent_job_id: Option<Uuid>,
 }
 
 /// A finished job as shown in the dashboard's "Completed" tab. Covers jobs that
@@ -536,6 +541,95 @@ pub struct PreemptRequest {
     pub force: bool,
 }
 
+/// Re-run / extend an existing job (v2.7.0 Phase 1). Every field overrides the
+/// corresponding part of the PARENT job's persisted config; omitted fields are
+/// inherited. No field selects where the clone runs — the server re-derives
+/// eligibility from the re-runner's own groups via `compute_eligibility`, exactly
+/// as a fresh submit. A re-run IS a submit: it is gated `SubmitJobs` and counts
+/// against the owner's fair-share / group submit quota.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct RerunRequest {
+    /// New attack mode (`-a`). Enables mode escalation (e.g. 3 → 1/6/7).
+    #[serde(default)]
+    pub attack_mode: Option<i16>,
+    /// New mask (brute `-a 3`, or the mask side of a hybrid). Replaces the parent.
+    #[serde(default)]
+    pub mask: Option<String>,
+    /// New arg-composition mode; usually inherited.
+    #[serde(default)]
+    pub arg_mode: Option<ArgMode>,
+    /// New raw custom command (full/semi-custom).
+    #[serde(default)]
+    pub custom_raw: Option<String>,
+    /// Second wordlist UUID for combinator / hybrid (reused ingested file).
+    #[serde(default)]
+    pub wordlist_file_id2: Option<Uuid>,
+    /// Replacement tuning flags; when present, replaces the parent's `extra_args`.
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+    /// Anti-redundancy helper: extend a uniform parent mask to this length,
+    /// prefilling a length-only mask (or an increment-from plan). Mutually
+    /// informative with `mask`; if both are set, `mask` wins and no transform runs.
+    #[serde(default)]
+    pub extend_to_len: Option<usize>,
+    /// `false` (default) ⇒ length-only mask (no --increment); `true` ⇒ emit
+    /// `--increment --increment-min <parent_len+1> --increment-max <new_len>`.
+    #[serde(default)]
+    pub extend_increment: bool,
+    /// Optional new name; defaults to "<parent name> (re-run)".
+    #[serde(default)]
+    pub name: Option<String>,
+    /// When true, compute + return the preview (mask, K, provenance, warnings)
+    /// WITHOUT creating a job. 200 instead of 201.
+    #[serde(default)]
+    pub preview: bool,
+    /// Audit note.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response for `POST /jobs/{id}/rerun`. `job` is the created clone (null on a
+/// `preview` request). The preview fields are always populated so the UI can show
+/// the derived mask, the new keyspace, the provenance line and any warnings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RerunResponse {
+    /// The newly-created clone; `None` when `preview = true`.
+    pub job: Option<JobView>,
+    /// The mask the clone will run (after override / anti-redundancy transform).
+    pub effective_mask: Option<String>,
+    /// Preview keyspace of the region this re-run covers, as a decimal string
+    /// (u128; may be very large). `None` ⇒ indeterminate (custom charset /
+    /// overflow) — the authoritative K is hashcat's `--keyspace` probe at dispatch.
+    pub new_keyspace_preview: Option<String>,
+    /// "derived from job <id>; that job searched keyspace 95^6 = …".
+    pub provenance: Option<String>,
+    /// Non-blocking warnings (e.g. the `-O` candidate-length cap).
+    pub warnings: Vec<String>,
+}
+
+/// One ancestor in a job's lineage (GET /jobs/{id}/lineage), newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LineageEntry {
+    pub id: Uuid,
+    pub name: String,
+    pub attack_mode: i16,
+    /// Compact key-config summary (mask / resource presence), for the UI.
+    pub config_summary: String,
+    /// Preview keyspace this ancestor searched, decimal string; `None` if unknown.
+    pub searched_keyspace: Option<String>,
+    /// `parent_job_id` of THIS entry (the next, older ancestor), or null at root.
+    pub parent_job_id: Option<Uuid>,
+    /// `rerun` | `extend` | null (the original submit).
+    pub lineage_kind: Option<String>,
+}
+
+/// Lineage chain for a job: itself first, then each ancestor via parent_job_id.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LineageView {
+    pub job_id: Uuid,
+    pub ancestry: Vec<LineageEntry>,
+}
+
 /// Per-group fair-share weight + quotas (PR3). Omit a group to use defaults
 /// (weight 100, no floor, no ceiling, no submit cap).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -714,6 +808,10 @@ impl Event {
         GroupQuotaEntry,
         PriorityOverrideRequest,
         PreemptRequest,
+        RerunRequest,
+        RerunResponse,
+        LineageEntry,
+        LineageView,
         Problem,
         Event,
         DeviceView,
