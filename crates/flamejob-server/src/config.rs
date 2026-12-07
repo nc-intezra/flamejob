@@ -87,6 +87,45 @@ pub struct SchedulerCfg {
     /// Defaults to the machine hostname.
     #[serde(default = "default_local_agent_name")]
     pub local_agent_name: String,
+    // --- v2.7.0 Phase 2: reservoir target-duration chunk sizing (remote fleet) ---
+    /// Target chunk DURATION in seconds on the remote fleet. A reservoir draw is
+    /// sized `rate * target_secs` clamped to `[chunk_min_len, chunk_max_len]`, so
+    /// chunks run roughly this long regardless of an agent's speed. Default 900.
+    #[serde(default = "default_target_secs")]
+    pub target_secs: u64,
+    /// Floor on a drawn/carved chunk's keyspace width — prevents sub-second
+    /// slivers. Default 1024.
+    #[serde(default = "default_chunk_min_len")]
+    pub chunk_min_len: u64,
+    /// Ceiling on a drawn chunk's keyspace width — prevents multi-hour,
+    /// un-preemptible chunks. Default 1_000_000_000.
+    #[serde(default = "default_chunk_max_len")]
+    pub chunk_max_len: u64,
+    /// Conservative keyspace-index/sec used to size an agent's FIRST chunk before
+    /// the observed-rate EMA has a sample (avoids a blocking benchmark round).
+    /// Default 1_000_000.
+    #[serde(default = "default_cold_rate")]
+    pub cold_rate: u64,
+    /// Minimum seconds between speculative tail re-slices for one job (D2
+    /// anti-thrash cooldown). Default 60.
+    #[serde(default = "default_reslice_cooldown_secs")]
+    pub reslice_cooldown_secs: i64,
+}
+
+fn default_target_secs() -> u64 {
+    900
+}
+fn default_chunk_min_len() -> u64 {
+    1024
+}
+fn default_chunk_max_len() -> u64 {
+    1_000_000_000
+}
+fn default_cold_rate() -> u64 {
+    1_000_000
+}
+fn default_reslice_cooldown_secs() -> i64 {
+    60
 }
 
 fn default_local_parallelism() -> usize {
@@ -291,6 +330,11 @@ impl Default for Config {
                 local_parallelism: 1,
                 max_concurrent_jobs: 8,
                 local_agent_name: default_local_agent_name(),
+                target_secs: default_target_secs(),
+                chunk_min_len: default_chunk_min_len(),
+                chunk_max_len: default_chunk_max_len(),
+                cold_rate: default_cold_rate(),
+                reslice_cooldown_secs: default_reslice_cooldown_secs(),
             },
             telemetry: TelemetryCfg {
                 enabled: true,

@@ -45,6 +45,22 @@ pub enum ArgMode {
     FullCustom,
 }
 
+/// How a job fans its chunks across the fleet (v2.7.0 Phase 2). `Spread` (the
+/// default, and what every pre-existing job deserializes to) lets the reservoir
+/// scheduler draw a chunk onto every free eligible agent slot at once — fan-out
+/// at t=0, bounded by fair-share. `Single` is the pre-v2.7.0 behaviour: at most
+/// one chunk of this job in flight at a time (the opt-out that neutralises the
+/// changed default — see the build plan §6). Server-side scheduling policy only;
+/// it never selects which agent runs the job (that stays server-derived via
+/// `compute_eligibility`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FanoutMode {
+    #[default]
+    Spread,
+    Single,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobConfig {
     pub wordlist_file_id: Option<Uuid>,
@@ -65,6 +81,11 @@ pub struct JobConfig {
     /// How this config was composed. Defaults to `Structured` for back-compat.
     #[serde(default)]
     pub arg_mode: ArgMode,
+    /// Fleet fan-out policy (v2.7.0 Phase 2). Defaults to `Spread` for every
+    /// existing and new job; set `single` to keep the pre-v2.7.0 one-chunk-at-a-
+    /// time behaviour.
+    #[serde(default)]
+    pub fanout: FanoutMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -772,6 +793,7 @@ impl Event {
         LoginResponse,
         MeResponse,
         ArgMode,
+        FanoutMode,
         JobConfig,
         JobCreate,
         ArgValidateRequest,

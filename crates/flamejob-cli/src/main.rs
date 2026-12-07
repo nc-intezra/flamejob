@@ -253,6 +253,7 @@ async fn main() -> Result<()> {
                         extra_args: vec![],
                         custom_raw: None,
                         arg_mode: Default::default(),
+                        fanout: Default::default(),
                     },
                 };
                 let job = client.create_job(&req).await?;

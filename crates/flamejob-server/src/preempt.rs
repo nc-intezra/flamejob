@@ -57,7 +57,7 @@ async fn audit(state: &AppState, actor: Uuid, action: &str, job: Uuid, detail: &
     .await;
 }
 
-async fn overall_progress(state: &AppState, job: Uuid) -> f64 {
+pub(crate) async fn overall_progress(state: &AppState, job: Uuid) -> f64 {
     sqlx::query_scalar(
         "SELECT COALESCE(SUM(CASE WHEN state='done' THEN GREATEST(keyspace_len,1)::float8 \
              ELSE progress*GREATEST(keyspace_len,1)::float8 END) \

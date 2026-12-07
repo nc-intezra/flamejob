@@ -10,19 +10,22 @@
 //! round-robin, so several jobs make progress at once and a single job still
 //! fans across every agent. A job finishes early as soon as every hash is
 //! cracked, and is finalized independently when its own chunks are all done.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
-use flamejob_api::{Event, JobConfig};
+use flamejob_api::{Event, FanoutMode, JobConfig};
 use flamejob_core::{JobState, RunHandle, Runner, RunnerTask, StatusUpdate, TaskState};
 use flamejob_runner::LocalRunner;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
+use crate::fill_plan::{self, plan_fill_pass, Assignment, JobSlot, Sizing};
+use crate::preempt::{MIN_RUN_SECS, SHIELD_FRAC};
+use crate::reservoir::{KeyRange, Reservoir};
 use crate::state::AppState;
 
 /// Per-job inputs shared by every chunk of that job.
@@ -74,6 +77,23 @@ pub struct Scheduler {
     max_chunks: i64,
     /// How many jobs may be admitted (running) at once. 0 = unlimited.
     max_concurrent_jobs: usize,
+    // --- v2.7.0 Phase 2: reservoir fan-out (remote fleet) ---
+    /// Whether the scheduler drives the remote fleet via the reservoir model.
+    /// The local single-box runner keeps the pre-v2.7.0 `plan_chunks` path.
+    remote_fleet: bool,
+    /// Target chunk duration; reservoir chunk size = `rate * target_secs` clamped
+    /// to `[t_pmin_len, t_pmax_len]`.
+    target_secs: u64,
+    t_pmin_len: u64,
+    t_pmax_len: u64,
+    /// Conservative keyspace-index/sec used to size an agent's FIRST chunk before
+    /// the observed-rate EMA has a sample.
+    cold_rate: u64,
+    /// Minimum seconds between speculative re-slices for one job (D2 anti-thrash).
+    reslice_cooldown_secs: i64,
+    /// job_id -> last speculative re-slice time (the clock lives here; the pure
+    /// reservoir/planner stay clock-free).
+    reslice_cooldown: Mutex<HashMap<Uuid, DateTime<Utc>>>,
 }
 
 /// Update a job's smoothed completion rate from a new progress observation and
@@ -121,6 +141,12 @@ pub fn spawn(state: AppState) {
     let chunk_size = state.cfg.scheduler.chunk_size;
     let max_chunks = state.cfg.scheduler.max_chunks.max(1);
     let state_cfg_max_concurrent_jobs = state.cfg.scheduler.max_concurrent_jobs;
+    let remote_fleet = state.cfg.scheduler.runner == "remote";
+    let target_secs = state.cfg.scheduler.target_secs.max(1);
+    let t_pmin_len = state.cfg.scheduler.chunk_min_len.max(1);
+    let t_pmax_len = state.cfg.scheduler.chunk_max_len.max(t_pmin_len);
+    let cold_rate = state.cfg.scheduler.cold_rate.max(1);
+    let reslice_cooldown_secs = state.cfg.scheduler.reslice_cooldown_secs.max(0);
     let sched = Arc::new(Scheduler {
         state,
         runner,
@@ -133,6 +159,13 @@ pub fn spawn(state: AppState) {
         chunk_size,
         max_chunks,
         max_concurrent_jobs: state_cfg_max_concurrent_jobs,
+        remote_fleet,
+        target_secs,
+        t_pmin_len,
+        t_pmax_len,
+        cold_rate,
+        reslice_cooldown_secs,
+        reslice_cooldown: Mutex::new(HashMap::new()),
     });
     metrics::gauge!("flamejob_build_info", "version" => env!("CARGO_PKG_VERSION")).set(1.0);
     tokio::spawn(sched.run());
@@ -175,7 +208,14 @@ impl Scheduler {
             if let Err(e) = self.tick().await {
                 tracing::warn!(error = %e, "scheduler tick failed");
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Event-driven (build plan §1.3): wake on the next free-eligible-slot
+            // event (agent enroll / Ready / finish / disconnect, or a submit), or
+            // after a backstop interval, whichever comes first. The backstop still
+            // drains a lost notification or a crash-recovered state.
+            tokio::select! {
+                _ = self.state.agents.dispatch.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
     }
 
@@ -254,25 +294,43 @@ impl Scheduler {
             self.prepare_inputs(job_id, hashlist_id, attack_mode, config)
                 .await?,
         );
-        let chunks = plan_chunks(inputs.total_keyspace, self.chunk_size, self.max_chunks);
 
         // Fresh set of chunk tasks (also clears a previous run on re-queue).
         sqlx::query("DELETE FROM tasks WHERE job_id = $1")
             .bind(job_id)
             .execute(&self.state.db)
             .await?;
-        for (off, len) in &chunks {
-            sqlx::query(
-                "INSERT INTO tasks (id, job_id, runner_id, keyspace_offset, keyspace_len, state) \
-                 VALUES ($1, $2, 'local', $3, $4, 'pending')",
-            )
-            .bind(Uuid::new_v4())
-            .bind(job_id)
-            .bind(off)
-            .bind(len)
-            .execute(&self.state.db)
-            .await?;
+
+        if self.remote_fleet {
+            // Reservoir model (v2.7.0 Phase 2): do NOT pre-partition the keyspace.
+            // The job holds [0, K) as its reservoir; `fill_fleet` draws target-
+            // duration chunks lazily on the free-eligible-slot event. dispatch_hw
+            // materializes to 0 from the now-empty `tasks` set. The next pass draws
+            // this job's first chunks (looped to fill every free eligible slot =
+            // fan-out at t=0).
+            tracing::info!(
+                %job_id,
+                keyspace = inputs.total_keyspace,
+                "job admitted (reservoir)"
+            );
+        } else {
+            // Local single-box runner: keep the pre-v2.7.0 pre-planned chunk set.
+            let chunks = plan_chunks(inputs.total_keyspace, self.chunk_size, self.max_chunks);
+            for (off, len) in &chunks {
+                sqlx::query(
+                    "INSERT INTO tasks (id, job_id, runner_id, keyspace_offset, keyspace_len, state) \
+                     VALUES ($1, $2, 'local', $3, $4, 'pending')",
+                )
+                .bind(Uuid::new_v4())
+                .bind(job_id)
+                .bind(off)
+                .bind(len)
+                .execute(&self.state.db)
+                .await?;
+            }
+            tracing::info!(%job_id, chunks = chunks.len(), "job admitted (chunked)");
         }
+
         self.inputs.lock().await.insert(job_id, inputs);
         sqlx::query("UPDATE jobs SET state = 'running', started_at = now() WHERE id = $1")
             .bind(job_id)
@@ -282,8 +340,8 @@ impl Scheduler {
             job_id,
             state: JobState::Running,
         });
-        tracing::info!(%job_id, chunks = chunks.len(), "job admitted (chunked)");
         // The next fill_fleet pass starts this job's chunks alongside the others.
+        self.state.agents.dispatch.notify_one();
         Ok(())
     }
 
@@ -413,7 +471,18 @@ impl Scheduler {
     /// for a single ungrouped tenant degenerates to the previous per-job
     /// round-robin. Stops at `Runner::capacity`, when nothing is pending, or when
     /// every eligible group is at its ceiling.
+    /// Distribute capacity: the reservoir fan-out planner on the remote fleet
+    /// (v2.7.0 Phase 2), or the pre-v2.7.0 pending-chunk round-robin on the local
+    /// single-box runner.
     async fn fill_fleet(self: &Arc<Self>) {
+        if self.remote_fleet {
+            self.fill_fleet_reservoir().await;
+        } else {
+            self.fill_fleet_local().await;
+        }
+    }
+
+    async fn fill_fleet_local(self: &Arc<Self>) {
         let want = self.runner.capacity().await.max(1);
         let quotas = self.load_quotas().await;
         loop {
@@ -472,6 +541,473 @@ impl Scheduler {
                 None => break,
             }
         }
+    }
+
+    /// Target-duration sizing bundle for the pure planner.
+    fn sizing(&self) -> Sizing {
+        Sizing {
+            target_secs: self.target_secs,
+            min_len: self.t_pmin_len,
+            max_len: self.t_pmax_len,
+        }
+    }
+
+    /// Reservoir fan-out pass (v2.7.0 Phase 2): snapshot → plan (pure) → execute.
+    /// The fair-share spine lives in `fill_plan::plan_fill_pass` (which calls the
+    /// identical `fairness::select_job`); this shell only gathers live state and
+    /// persists + dispatches the planner's assignments. Fan-out at t=0 is the
+    /// planner filling every free eligible slot in one pass.
+    async fn fill_fleet_reservoir(self: &Arc<Self>) {
+        let want = self.runner.capacity().await.max(1);
+        let quotas = self.load_quotas().await;
+        let free = self.state.agents.free_slots_by_agent().await;
+
+        // Current per-job in-flight counts (authoritative in-memory dispatch map).
+        let if_job: HashMap<Uuid, i64> = {
+            let inflight = self.inflight.lock().await;
+            let mut m: HashMap<Uuid, i64> = HashMap::new();
+            for v in inflight.values() {
+                *m.entry(v.job_id).or_insert(0) += 1;
+            }
+            m
+        };
+
+        // Running jobs with ready inputs → a JobSlot per job for the planner.
+        let rows = self.fillable_candidate_rows_v2().await; // (id, group, prio, created_at)
+        let ready: HashSet<Uuid> = self.inputs.lock().await.keys().copied().collect();
+        let mut slots: Vec<JobSlot> = Vec::new();
+        for (job_id, group, priority, created_at) in rows {
+            if !ready.contains(&job_id) {
+                continue;
+            }
+            let Some((total_keyspace, fanout)) = self.job_sizing(job_id).await else {
+                continue;
+            };
+            let allowed = self.eligible_agents_for(job_id).await; // server-derived
+            let reservoir = self.reservoir_for(job_id, total_keyspace).await;
+            let rate = self.rate_estimate_for(job_id).await;
+            let pending = self.pending_ranges(job_id).await;
+            let reslice_ready = self.reslice_ready(job_id).await;
+            slots.push(JobSlot {
+                job_id,
+                group,
+                priority,
+                created_at,
+                fanout,
+                allowed_agents: allowed,
+                rate,
+                pending,
+                reservoir,
+                in_flight_seed: *if_job.get(&job_id).unwrap_or(&0),
+                reslice_ready,
+            });
+        }
+
+        // The pure pass decision (fairness + eligibility + fan-out + re-slice).
+        let assignments = plan_fill_pass(
+            &mut slots,
+            &free,
+            &quotas,
+            self.sizing(),
+            SHIELD_FRAC,
+            want,
+            Uuid::new_v4, // production ids; the unit tests inject a seeded minter
+        );
+
+        // Execute each placement (one txn each — I3). A speculative placement is
+        // re-validated against its chosen parent's MIN_RUN_SECS before dispatch.
+        for a in assignments {
+            self.execute_assignment(a).await;
+        }
+    }
+
+    /// Read the job's `tasks` rows and reconstruct its in-memory `Reservoir` (the
+    /// materialization decision — reconstructed, NO new column; the round-trip is
+    /// unit-tested on the pure `fill_plan::reservoir_from_rows`).
+    async fn reservoir_for(&self, job_id: Uuid, total_keyspace: i64) -> Reservoir {
+        let rows: Vec<fill_plan::TaskRow> = sqlx::query_as::<
+            _,
+            (Uuid, i64, i64, f64, String, bool, Option<Uuid>),
+        >(
+            "SELECT id, keyspace_offset, keyspace_len, progress, state::text, \
+                        speculative, parent_task_id \
+                 FROM tasks WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(
+            |(id, offset, len, progress, state, speculative, parent_task_id)| fill_plan::TaskRow {
+                id,
+                offset,
+                len,
+                progress,
+                state,
+                speculative,
+                parent_task_id,
+            },
+        )
+        .collect();
+        fill_plan::reservoir_from_rows(&rows, total_keyspace)
+    }
+
+    /// Observed keyspace-index rate (indices/sec) for a job, from the observed-
+    /// rate EMA mirrored in the in-memory `progress` map as `(fraction, speed)`.
+    /// MAX observed speed across the job's live chunks; a fresh agent with no
+    /// sample uses the cold default (`pick_rate`).
+    async fn rate_estimate_for(&self, job_id: Uuid) -> u64 {
+        let task_ids: Vec<Uuid> = {
+            let inflight = self.inflight.lock().await;
+            inflight
+                .iter()
+                .filter(|(_, i)| i.job_id == job_id)
+                .map(|(t, _)| *t)
+                .collect()
+        };
+        let observed = {
+            let prog = self.progress.lock().await;
+            task_ids
+                .iter()
+                .filter_map(|t| prog.get(t).map(|(_, speed)| *speed))
+                .filter(|s| *s > 0)
+                .max()
+                .map(|s| s as u64)
+        };
+        fill_plan::pick_rate(observed, self.cold_rate)
+    }
+
+    /// Existing `pending` task rows for a job, oldest-offset first, each with its
+    /// real `tasks.id` so the IO shell adopts (re-runs) the row in place.
+    async fn pending_ranges(&self, job_id: Uuid) -> VecDeque<(Uuid, KeyRange)> {
+        let rows: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+            "SELECT id, keyspace_offset, keyspace_len FROM tasks \
+             WHERE job_id = $1 AND state = 'pending' AND keyspace_len > 0 \
+             ORDER BY keyspace_offset",
+        )
+        .bind(job_id)
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap_or_default();
+        rows.into_iter()
+            .map(|(id, o, l)| (id, KeyRange::new(o.max(0) as u64, (o + l).max(0) as u64)))
+            .collect()
+    }
+
+    /// The job-level clock-bound D2 gate (per-job cooldown + the SQL
+    /// `overall_progress` near-completion shield). The per-PARENT MIN_RUN_SECS
+    /// (`started_at`) check is applied in `execute_assignment` on the parent the
+    /// pure planner actually chose.
+    async fn reslice_ready(&self, job_id: Uuid) -> bool {
+        {
+            let cd = self.reslice_cooldown.lock().await;
+            if let Some(last) = cd.get(&job_id) {
+                if (Utc::now() - *last).num_seconds() < self.reslice_cooldown_secs {
+                    return false;
+                }
+            }
+        }
+        // Richer near-completion shield (partial progress of running chunks, not
+        // just `done` ranges).
+        crate::preempt::overall_progress(&self.state, job_id).await < SHIELD_FRAC
+    }
+
+    /// Persist + dispatch ONE planned assignment. Each is one txn (I3). A draw /
+    /// speculative carve is a fresh `running` row (the INSERT is the durable
+    /// dispatch_hw advance); a pending `adopt` re-runs the existing row in place.
+    /// Dispatch happens only after the commit.
+    async fn execute_assignment(self: &Arc<Self>, a: Assignment) {
+        let off = a.range.start as i64; // < 2^63 (K << i64::MAX)
+        let len = a.range.len() as i64;
+
+        // (a) Adopt an existing pending row (retry / preempt-resume tail): reuse
+        // its id, mark running + stamp started_at, dispatch. No new row.
+        if a.adopt {
+            self.start_chunk(a.job_id, a.chunk_id, off, len).await;
+            return;
+        }
+
+        let allowed = self.eligible_agents_for(a.job_id).await; // re-derive at dispatch
+
+        if a.speculative {
+            // Per-parent MIN_RUN_SECS, on the parent the planner chose — the one
+            // clock-bound, per-parent guard, kept in IO. Measured from started_at,
+            // not updated_at (progress writes bump updated_at every frame).
+            if !self.parent_ran_long_enough(a.parent).await {
+                return; // slot goes unused this pass; the next event retries
+            }
+            let mut tx = match self.state.db.begin().await {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            if sqlx::query(
+                "INSERT INTO tasks (id, job_id, runner_id, keyspace_offset, keyspace_len, \
+                                    state, speculative, parent_task_id, started_at) \
+                 VALUES ($1, $2, 'remote', $3, $4, 'running', true, $5, now())",
+            )
+            .bind(a.chunk_id)
+            .bind(a.job_id)
+            .bind(off)
+            .bind(len)
+            .bind(a.parent)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+            {
+                let _ = tx.rollback().await;
+                return;
+            }
+            // Audit in the SAME txn (invariant §2).
+            if sqlx::query(
+                "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+                 VALUES (NULL, 'schedule.reslice', 'job', $1, 'ok', $2)",
+            )
+            .bind(a.job_id.to_string())
+            .bind(serde_json::json!({
+                "parent_task_id": a.parent,
+                "speculative_task_id": a.chunk_id,
+                "keyspace_offset": off,
+                "keyspace_len": len,
+                "reason": "reservoir dry; carve idle-agent tail",
+            }))
+            .execute(&mut *tx)
+            .await
+            .is_err()
+            {
+                let _ = tx.rollback().await;
+                return;
+            }
+            if tx.commit().await.is_err() {
+                return;
+            }
+            self.reslice_cooldown
+                .lock()
+                .await
+                .insert(a.job_id, Utc::now());
+        } else {
+            // Reservoir draw: one INSERT = the durable dispatch_hw advance.
+            let mut tx = match self.state.db.begin().await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(job_id = %a.job_id, error = %e, "draw: begin txn failed");
+                    return;
+                }
+            };
+            if let Err(e) = sqlx::query(
+                "INSERT INTO tasks (id, job_id, runner_id, keyspace_offset, keyspace_len, \
+                                    state, speculative, started_at) \
+                 VALUES ($1, $2, 'remote', $3, $4, 'running', false, now()) \
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(a.chunk_id)
+            .bind(a.job_id)
+            .bind(off)
+            .bind(len)
+            .execute(&mut *tx)
+            .await
+            {
+                tracing::error!(job_id = %a.job_id, error = %e, "draw: insert task failed");
+                let _ = tx.rollback().await;
+                return;
+            }
+            if let Err(e) = tx.commit().await {
+                tracing::error!(job_id = %a.job_id, error = %e, "draw: commit failed");
+                return;
+            }
+        }
+
+        // Dispatch AFTER commit (ordinary RunnerTask; shared constructor).
+        self.dispatch_task(a.job_id, a.chunk_id, off, len, allowed)
+            .await;
+    }
+
+    /// MIN_RUN_SECS guard for a re-slice parent, measured from `started_at` (the
+    /// exact →running time; NOT `updated_at`, which progress writes bump every
+    /// frame). NULL `started_at` (never actually ran) ⇒ conservatively false.
+    async fn parent_ran_long_enough(&self, parent: Option<Uuid>) -> bool {
+        let Some(pid) = parent else { return false };
+        let run_secs: Option<i64> = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM (now() - started_at))::bigint FROM tasks \
+             WHERE id = $1 AND state = 'running' AND started_at IS NOT NULL",
+        )
+        .bind(pid)
+        .fetch_optional(&self.state.db)
+        .await
+        .ok()
+        .flatten();
+        run_secs.map(|s| s >= MIN_RUN_SECS).unwrap_or(false)
+    }
+
+    /// `(job_id) -> (total_keyspace, fanout)`: K from the cached inputs, fanout
+    /// from the job's `config` JSON (`config.fanout`, #[serde(default)] = Spread).
+    async fn job_sizing(&self, job_id: Uuid) -> Option<(i64, FanoutMode)> {
+        let total = self
+            .inputs
+            .lock()
+            .await
+            .get(&job_id)
+            .map(|i| i.total_keyspace)?;
+        let cfg: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT config FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(&self.state.db)
+                .await
+                .ok()
+                .flatten();
+        let fanout = cfg
+            .and_then(|v| serde_json::from_value::<JobConfig>(v).ok())
+            .map(|c| c.fanout)
+            .unwrap_or_default();
+        Some((total, fanout))
+    }
+
+    /// Candidate rows for the reservoir pass: every running job (the precise
+    /// reservoir/reslice decision is the planner's; `blocked` prunes empties).
+    async fn fillable_candidate_rows_v2(&self) -> Vec<(Uuid, String, i32, i64)> {
+        sqlx::query_as(
+            "SELECT j.id, COALESCE(j.owner_group_sid, ''), \
+                    COALESCE(j.priority_override, j.priority), \
+                    EXTRACT(EPOCH FROM j.created_at)::bigint \
+             FROM jobs j WHERE j.state = 'running'",
+        )
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Build the RunnerTask (server-derived pin + eligibility), start it on the
+    /// runner, register it in-flight, and spawn the consume loop. Does NOT set the
+    /// row's state (callers do: `start_chunk` → the running UPDATE; draw/reslice →
+    /// the INSERT). The only RunnerTask constructor on the reservoir path, so pin
+    /// + eligibility stay server-derived for every path.
+    async fn dispatch_task(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        task_id: Uuid,
+        offset: i64,
+        len: i64,
+        allowed_agents: Option<Vec<Uuid>>,
+    ) -> bool {
+        let inputs = match self.inputs.lock().await.get(&job_id).cloned() {
+            Some(i) => i,
+            None => return false,
+        };
+        let pinned_agent_id: Option<Uuid> =
+            sqlx::query_scalar::<_, Option<Uuid>>("SELECT pinned_agent_id FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_one(&self.state.db)
+                .await
+                .unwrap_or(None);
+        let task = RunnerTask {
+            task_id,
+            hash_type: inputs.hash_type,
+            attack_mode: inputs.attack_mode,
+            hash_file: inputs.hash_file.clone(),
+            primary: inputs.primary.clone(),
+            secondary: inputs.secondary.clone(),
+            rules: inputs.rules.clone(),
+            keyspace_offset: offset,
+            keyspace_len: len,
+            extra_args: inputs.extra_args.clone(),
+            pinned_agent_id,
+            allowed_agents,
+        };
+        let (tx, rx) = mpsc::channel(64);
+        match self.runner.start(&task, tx).await {
+            Ok(handle) => {
+                self.inflight
+                    .lock()
+                    .await
+                    .insert(task_id, Inflight { job_id, handle });
+                self.progress.lock().await.insert(task_id, (0.0, 0));
+                let me = self.clone();
+                tokio::spawn(me.consume(job_id, task_id, rx));
+                tracing::info!(%job_id, %task_id, offset, len, "chunk running");
+                true
+            }
+            Err(e) => {
+                tracing::error!(%job_id, %task_id, error = %e, "chunk failed to start");
+                // Leave the range COVERED (row exists) and re-dispatchable: flip it
+                // back to pending. dispatch_hw does NOT rewind (monotonic) — the
+                // range stays owned, preserving I1 (no skip).
+                let _ = self.set_task(task_id, "pending").await;
+                self.handle_chunk_failure(job_id, task_id).await;
+                false
+            }
+        }
+    }
+
+    /// Cancel-the-loser (D2 step 4): when a speculative tail `[M, end)` and its
+    /// parent both cover `[M, end)`, cancel whichever side's cursor is behind once
+    /// a winner is clear and still short of `end`. Keyspace handoff is exhaustion-
+    /// safe (`reservoir::cancel` marks only the searched head), so no gap (I1).
+    /// Invoked from `consume` after each progress write and from `finalize_chunk`.
+    async fn maybe_cancel_overlap_loser(self: &Arc<Self>, job_id: Uuid) {
+        let pairs: Vec<(Uuid, Uuid, i64, f64, f64)> = sqlx::query_as(
+            "SELECT s.id, s.parent_task_id, s.keyspace_offset, \
+                    s.progress, COALESCE(p.progress, 0) \
+             FROM tasks s JOIN tasks p ON p.id = s.parent_task_id \
+             WHERE s.job_id = $1 AND s.speculative = true \
+               AND s.state = 'running' AND p.state = 'running'",
+        )
+        .bind(job_id)
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap_or_default();
+
+        for (spec_id, parent_id, m, spec_prog, parent_prog) in pairs {
+            let spec_len: i64 = self.task_len(spec_id).await; // end - M
+            let end = m + spec_len;
+            let spec_abs = m + ((spec_len as f64) * spec_prog.clamp(0.0, 1.0)).floor() as i64;
+            let (p_off, p_len) = self.task_range(parent_id).await;
+            let parent_abs = p_off + ((p_len as f64) * parent_prog.clamp(0.0, 1.0)).floor() as i64;
+
+            // If either side has already crossed `end`, nature took its course.
+            if parent_abs >= end || spec_abs >= end {
+                continue;
+            }
+            if parent_abs > spec_abs {
+                // Parent is winning the tail → cancel the speculative loser.
+                self.cancel_one_chunk(job_id, spec_id).await;
+            } else if spec_abs > parent_abs {
+                // Speculative is winning → cancel the parent's overlap. The
+                // parent's head [p_off, M) is already searched by the time its
+                // cursor reaches M, so cancelling at M forfeits no work; the spec
+                // row carries [M, end) to completion.
+                self.cancel_one_chunk(job_id, parent_id).await;
+            }
+        }
+    }
+
+    /// Scoped-cancel one chunk (reuse of the existing cancel path) and retire its
+    /// row `done` — for an overlap loser the winner already covers the remainder,
+    /// so no re-dispatch occurs and no gap is left.
+    async fn cancel_one_chunk(self: &Arc<Self>, job_id: Uuid, task_id: Uuid) {
+        for h in self.inflight_handles_for(job_id).await {
+            if h.task_id == task_id {
+                let _ = self.runner.cancel(&h).await; // existing scoped cancel
+            }
+        }
+        let _ = self.set_task(task_id, "done").await;
+        self.inflight.lock().await.remove(&task_id);
+        self.progress.lock().await.remove(&task_id);
+    }
+
+    async fn task_len(&self, task_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT keyspace_len FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn task_range(&self, task_id: Uuid) -> (i64, i64) {
+        sqlx::query_as("SELECT keyspace_offset, keyspace_len FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap_or((0, 0))
     }
 
     /// owner group SID (``"" `` = ungrouped) for every active job, for in-flight
@@ -666,7 +1202,14 @@ impl Scheduler {
         .flatten()
     }
 
-    /// Launch one specific pending chunk. Returns true if it is now in flight.
+    /// Launch one specific EXISTING pending chunk (local round-robin, or a
+    /// reservoir pending-row adopt). Returns true if it is now in flight.
+    ///
+    /// Marks the row running and stamps `started_at = now()` in one dedicated
+    /// UPDATE (NOT the generic `set_task`, which is reused for
+    /// done/failed/paused/pending and must not touch `started_at`), so the exact
+    /// →running time backs the MIN_RUN_SECS speculative guard. Then dispatches via
+    /// the shared `dispatch_task` constructor (server-derived pin + eligibility).
     async fn start_chunk(
         self: &Arc<Self>,
         job_id: Uuid,
@@ -674,57 +1217,16 @@ impl Scheduler {
         offset: i64,
         len: i64,
     ) -> bool {
-        let inputs = match self.inputs.lock().await.get(&job_id).cloned() {
-            Some(i) => i,
-            None => return false,
-        };
-        // Read the pin fresh at dispatch time so pinning a job mid-run takes
-        // effect on its next chunk (the remote runner honors it; local ignores).
-        let pinned_agent_id: Option<Uuid> =
-            sqlx::query_scalar::<_, Option<Uuid>>("SELECT pinned_agent_id FROM jobs WHERE id = $1")
-                .bind(job_id)
-                .fetch_one(&self.state.db)
-                .await
-                .unwrap_or(None);
-        // Re-derive pool eligibility live at dispatch, so revoking a grant or
-        // moving an agent out of a pool takes effect on the next chunk. Empty
-        // `eligible_pool_ids` (local/unrestricted job) => None (any agent).
         let allowed_agents = self.eligible_agents_for(job_id).await;
-        let task = RunnerTask {
-            task_id,
-            hash_type: inputs.hash_type,
-            attack_mode: inputs.attack_mode,
-            hash_file: inputs.hash_file.clone(),
-            primary: inputs.primary.clone(),
-            secondary: inputs.secondary.clone(),
-            rules: inputs.rules.clone(),
-            keyspace_offset: offset,
-            keyspace_len: len,
-            extra_args: inputs.extra_args.clone(),
-            pinned_agent_id,
-            allowed_agents,
-        };
-        // Mark running before dispatch so the next fill iteration won't re-pick it.
-        let _ = self.set_task(task_id, "running").await;
-        let (tx, rx) = mpsc::channel(64);
-        match self.runner.start(&task, tx).await {
-            Ok(handle) => {
-                self.inflight
-                    .lock()
-                    .await
-                    .insert(task_id, Inflight { job_id, handle });
-                self.progress.lock().await.insert(task_id, (0.0, 0));
-                let me = self.clone();
-                tokio::spawn(me.consume(job_id, task_id, rx));
-                tracing::info!(%job_id, %task_id, offset, len, "chunk running");
-                true
-            }
-            Err(e) => {
-                tracing::error!(%job_id, %task_id, error = %e, "chunk failed to start");
-                self.handle_chunk_failure(job_id, task_id).await;
-                false
-            }
-        }
+        let _ = sqlx::query(
+            "UPDATE tasks SET state = 'running', started_at = now(), updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&self.state.db)
+        .await;
+        self.dispatch_task(job_id, task_id, offset, len, allowed_agents)
+            .await
     }
 
     async fn consume(
@@ -748,6 +1250,11 @@ impl Scheduler {
                 .lock()
                 .await
                 .insert(task_id, (u.progress, u.speed));
+            // D2 cancel-the-loser: as a speculative pair advances, cancel whichever
+            // side falls behind at the carve boundary (reservoir path only).
+            if self.remote_fleet {
+                self.maybe_cancel_overlap_loser(job_id).await;
+            }
             // Observed-rate ETA first; fall back to hashcat's own estimate only
             // when it's actually in the future. Never store a past timestamp —
             // that's what rendered as "soon".
@@ -779,6 +1286,12 @@ impl Scheduler {
         // This chunk is no longer running.
         self.inflight.lock().await.remove(&task_id);
         self.progress.lock().await.remove(&task_id);
+
+        // D2 cancel-the-loser: a chunk that just crossed the carve boundary retires
+        // its overlapping speculative partner (reservoir path only).
+        if self.remote_fleet {
+            self.maybe_cancel_overlap_loser(job_id).await;
+        }
 
         match self.job_state(job_id).await.as_str() {
             "cancelled" => {
