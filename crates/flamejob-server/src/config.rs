@@ -252,6 +252,14 @@ pub struct CloudPoolCfg {
     /// spin-up isn't paid only to be killed). Default 300.
     #[serde(default = "default_cloud_min_lifetime_secs")]
     pub min_lifetime_secs: u64,
+    /// Estimated price per instance per hour, in whole currency units (e.g. USD),
+    /// used to translate a per-job `burst.max_spend` budget into an affordable
+    /// instance count (v2.7.0 Phase 3). `0` (default, unknown) ⇒ the per-job
+    /// spend cap is not price-bound; the per-job `max_instances` and the per-pool
+    /// `max` still apply. Prefer measuring this from `cloud_instances.spend_estimate`
+    /// over hard-coding provider figures.
+    #[serde(default)]
+    pub usd_per_hour: f64,
     /// Env var name holding the provider API key (read at startup).
     pub api_key_env: String,
     /// WSS endpoint launched agents dial (passed as `FJ_SERVER`). Optional if

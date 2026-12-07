@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::driver::{CloudDriver, CloudInstanceSpec};
 use super::nebius::NebiusDriver;
-use super::plan::{plan_scaling, PoolDemand};
+use super::plan::{plan_with_burst, PoolDemand};
 use super::runpod::RunPodDriver;
 use crate::config::CloudPoolCfg;
 use crate::state::AppState;
@@ -122,6 +122,10 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
     for id in &live_ids {
         rt.owned.entry(id.clone()).or_insert(now);
     }
+    // Keep the durable table truthful: mark any of this pool's non-stopped rows
+    // the provider no longer lists as 'stopped' (so a restart doesn't leave
+    // phantom "running" rows, and spend attribution stays correct).
+    reconcile_instances(state, &rt.cfg.name, &live_ids).await;
 
     // Instances the provider reports as actually running (vs provisioning),
     // among those we own — for the status snapshot.
@@ -153,7 +157,19 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
         min: rt.cfg.min.max(0),
         max: rt.cfg.max.max(0),
     };
-    let plan = plan_scaling(&demand);
+    // Fold in any job-scoped burst demand the scheduler published for this pool
+    // (v2.7.0 Phase 3). The demand is already in instance units, guarded, and
+    // clamped per job (double-count, per-job max_instances, per-job spend cap,
+    // sensitive-hashlist gate, SHIELD_FRAC). `plan_with_burst` keeps the per-pool
+    // `[min, max]` ceiling via the same `plan_scaling` clamp.
+    let burst_extra = state
+        .burst_demand
+        .read()
+        .await
+        .get(&pool_id)
+        .copied()
+        .unwrap_or(0);
+    let plan = plan_with_burst(&demand, burst_extra);
 
     // 4) Cooldown guard. A no-op or a cooled-down tick still publishes the
     //    current snapshot before returning.
@@ -167,12 +183,18 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
 
     if plan.launch > 0 {
         let n = plan.launch.min(MAX_STEP_PER_TICK);
-        let spec = self_spec(&rt.cfg)?;
+        let burst_driven = burst_extra > 0;
         let mut launched = 0i64;
         for _ in 0..n {
+            // One single-use correlation token per launch: handed to the booting
+            // agent as FJ_INSTANCE_TOKEN and stored on the durable row, so the
+            // agent's Hello echo ties it to its cloud_instances record.
+            let token = Uuid::new_v4().to_string();
+            let spec = self_spec(&rt.cfg, &token)?;
             match rt.driver.launch(&spec).await {
                 Ok(inst) => {
                     rt.owned.insert(inst.id.clone(), Instant::now());
+                    record_launch(state, &rt.cfg, &inst.id, &token, burst_driven).await;
                     launched += 1;
                 }
                 Err(e) => {
@@ -188,24 +210,31 @@ async fn tick_pool(state: &AppState, rt: &mut PoolRuntime) -> anyhow::Result<()>
             tracing::info!(pool = %rt.cfg.name, provider = rt.driver.provider(), launched, "cloud scaled up");
         }
     } else if plan.terminate > 0 {
-        // Only terminate instances past their minimum lifetime, oldest first.
+        // Only terminate instances past their minimum lifetime. Prefer a
+        // provably-idle, correlated instance (v2.7.0 Phase 3): the Hello-echo
+        // correlation lets us terminate an instance whose agent currently holds
+        // no work over one we'd be guessing about. Within each class, oldest
+        // first. Keyspace handoff (#48) still makes an unlucky eviction cheap.
         let min_life = Duration::from_secs(rt.cfg.min_lifetime_secs);
-        let mut terminable: Vec<(String, Instant)> = rt
+        let idle_ids = idle_correlated_instances(state, &rt.cfg.name).await;
+        let mut terminable: Vec<(String, Instant, bool)> = rt
             .owned
             .iter()
             .filter(|(_, seen)| now.duration_since(**seen) >= min_life)
-            .map(|(id, seen)| (id.clone(), *seen))
+            .map(|(id, seen)| (id.clone(), *seen, idle_ids.contains(id)))
             .collect();
-        terminable.sort_by_key(|(_, seen)| *seen); // oldest first
+        // Idle-correlated first (true sorts after false, so negate), then oldest.
+        terminable.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
         let n = plan
             .terminate
             .min(MAX_STEP_PER_TICK)
             .min(terminable.len() as i64);
         let mut terminated = 0i64;
-        for (id, _) in terminable.into_iter().take(n as usize) {
+        for (id, _, _) in terminable.into_iter().take(n as usize) {
             match rt.driver.terminate(&id).await {
                 Ok(()) => {
                     rt.owned.remove(&id);
+                    mark_instance_stopped(state, &id).await;
                     terminated += 1;
                 }
                 Err(e) => {
@@ -256,8 +285,9 @@ async fn write_status(state: &AppState, rt: &PoolRuntime, running: i64, pending:
 
 /// Build the launch spec for a pool, reading the per-launch enrollment token
 /// from its configured env var (empty if unset — the booting agent then relies
-/// on a baked-in credential).
-fn self_spec(cfg: &CloudPoolCfg) -> anyhow::Result<CloudInstanceSpec> {
+/// on a baked-in credential). `instance_token` is the single-use correlation
+/// token the booting agent echoes back in its Hello (FJ_INSTANCE_TOKEN).
+fn self_spec(cfg: &CloudPoolCfg, instance_token: &str) -> anyhow::Result<CloudInstanceSpec> {
     let token = if cfg.enroll_token_env.is_empty() {
         String::new()
     } else {
@@ -269,6 +299,9 @@ fn self_spec(cfg: &CloudPoolCfg) -> anyhow::Result<CloudInstanceSpec> {
     }
     if !token.is_empty() {
         env.push(("FJ_ENROLL_TOKEN".to_string(), token));
+    }
+    if !instance_token.is_empty() {
+        env.push(("FJ_INSTANCE_TOKEN".to_string(), instance_token.to_string()));
     }
     Ok(CloudInstanceSpec {
         gpu: cfg.gpu.clone(),
@@ -323,6 +356,81 @@ async fn free_slots_in_pool(state: &AppState, pool_id: Uuid) -> i64 {
         .filter_map(|a| free.get(a))
         .map(|s| *s as i64)
         .sum()
+}
+
+/// Record a launched instance into the durable `cloud_instances` table (v2.7.0
+/// Phase 3). Survives a restart so no paid instance is ever leaked, carries the
+/// single-use correlation token for the Hello echo, stamps the minimum-lifetime
+/// floor, and attributes the launch (burst-driven vs steady-state autoscaler).
+async fn record_launch(
+    state: &AppState,
+    cfg: &CloudPoolCfg,
+    instance_id: &str,
+    launch_token: &str,
+    burst_driven: bool,
+) {
+    let actor = if burst_driven { "burst" } else { "system" };
+    let _ = sqlx::query(
+        "INSERT INTO cloud_instances \
+           (instance_id, provider, pool_id, launch_token, launched_at, \
+            min_lifetime_until, state, triggering_actor) \
+         VALUES ($1, $2, $3, $4, now(), now() + make_interval(secs => $5), 'pending', $6) \
+         ON CONFLICT (instance_id) DO NOTHING",
+    )
+    .bind(instance_id)
+    .bind(&cfg.provider)
+    .bind(&cfg.name)
+    .bind(launch_token)
+    .bind(cfg.min_lifetime_secs as f64)
+    .bind(actor)
+    .execute(&state.db)
+    .await;
+}
+
+/// Mark a terminated instance's durable row stopped.
+async fn mark_instance_stopped(state: &AppState, instance_id: &str) {
+    let _ = sqlx::query("UPDATE cloud_instances SET state = 'stopped' WHERE instance_id = $1")
+        .bind(instance_id)
+        .execute(&state.db)
+        .await;
+}
+
+/// Mark any of a pool's non-stopped rows the provider no longer lists as stopped.
+async fn reconcile_instances(state: &AppState, pool_name: &str, live_ids: &[String]) {
+    let _ = sqlx::query(
+        "UPDATE cloud_instances SET state = 'stopped' \
+         WHERE pool_id = $1 AND state <> 'stopped' AND NOT (instance_id = ANY($2))",
+    )
+    .bind(pool_name)
+    .bind(live_ids)
+    .execute(&state.db)
+    .await;
+}
+
+/// Instance ids in this pool whose correlated agent currently holds no running
+/// work (provably idle) — the preferred termination targets. An instance that
+/// never connected (agent_id NULL) is treated as idle too (it is doing nothing).
+async fn idle_correlated_instances(state: &AppState, pool_name: &str) -> Vec<String> {
+    let rows: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT instance_id, agent_id FROM cloud_instances \
+         WHERE pool_id = $1 AND state <> 'stopped'",
+    )
+    .bind(pool_name)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    // Agents with at least one running task right now (via the live hub map) are
+    // busy; everything else counts as idle.
+    let busy: std::collections::HashSet<Uuid> = state
+        .agents
+        .running_task_agents()
+        .await
+        .into_iter()
+        .collect();
+    rows.into_iter()
+        .filter(|(_, agent)| agent.map(|a| !busy.contains(&a)).unwrap_or(true))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 async fn audit_scale(

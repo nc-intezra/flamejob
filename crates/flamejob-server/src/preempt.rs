@@ -9,11 +9,14 @@ use axum::Json;
 use chrono::Utc;
 use uuid::Uuid;
 
-use flamejob_api::{Event, PreemptRequest, PriorityOverrideRequest};
+use flamejob_api::{
+    Event, JobConfig, PreemptRequest, PriorityOverrideRequest, ScaleRequest, ScaleResponse,
+};
 use flamejob_core::{Capability, JobState};
 
 use crate::auth::AuthUser;
 use crate::error::AppError;
+use crate::pools::cloud_burst_allowed;
 use crate::state::AppState;
 
 /// A running job is not preemptible if it only just started (not worth
@@ -216,6 +219,144 @@ pub async fn preempt_job(
     )
     .await;
     Ok(StatusCode::ACCEPTED)
+}
+
+#[utoipa::path(
+    post, path = "/jobs/{id}/scale", tag = "jobs", security(("bearer" = [])),
+    params(("id" = Uuid, Path,)), request_body = ScaleRequest,
+    responses(
+        (status = 202, body = ScaleResponse, description = "Scale applied (widen and/or burst enrolled)"),
+        (status = 400, description = "Not running, or bad burst target / caps"),
+        (status = 403, description = "Missing ManageScheduling (or ManageCloud for burst), or sensitive hashlist un-burstable"),
+        (status = 404, description = "Job not found")
+    )
+)]
+pub async fn scale_job(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ScaleRequest>,
+) -> Result<(StatusCode, Json<ScaleResponse>), AppError> {
+    // Base gate: every scale action is a scheduling override. A burst block
+    // additionally requires ManageCloud (checked below) — server-derived
+    // eligibility; the body expresses intent only and never names an agent.
+    auth.require(Capability::ManageScheduling)?;
+
+    // Load the job's state + config + its hashlist's sensitivity flag in one go.
+    let row: Option<(String, serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT j.state::text, j.config, h.sensitive \
+         FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id WHERE j.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (job_state, config_json, sensitive) =
+        row.ok_or_else(|| AppError::NotFound("job not found".into()))?;
+    if job_state != "running" {
+        return Err(AppError::BadRequest(format!(
+            "job is {job_state}, only a running job can be scaled"
+        )));
+    }
+
+    let reason = req.reason.as_deref().unwrap_or("");
+    let add_local = req.add_local.unwrap_or(false);
+    let mut widened_local = false;
+
+    // --- Cloud burst (additionally gated ManageCloud; sensitivity re-checked) ---
+    let mut effective_burst = None;
+    if let Some(burst) = req.burst {
+        auth.require(Capability::ManageCloud)?;
+
+        // Sensitivity gate on the SCALE path (not only at submit): a sensitive
+        // hashlist is un-burstable — it must never reach a rented third-party GPU.
+        cloud_burst_allowed(sensitive).map_err(|m| AppError::Forbidden(m.into()))?;
+
+        if burst.max_instances < 0 || !(burst.max_spend.is_finite()) || burst.max_spend < 0.0 {
+            return Err(AppError::BadRequest(
+                "burst max_instances and max_spend must be non-negative".into(),
+            ));
+        }
+
+        // Validate the target is a configured cloud-backed agent pool (server-
+        // derived — the body names a pool only to size demand, never an agent).
+        let pool_name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM agent_pools WHERE id = $1")
+                .bind(burst.pool_id)
+                .fetch_optional(&state.db)
+                .await?;
+        let pool_name =
+            pool_name.ok_or_else(|| AppError::BadRequest("unknown burst target pool".into()))?;
+        let is_cloud_pool = state
+            .cfg
+            .cloud
+            .pools
+            .iter()
+            .any(|p| p.agent_pool == pool_name);
+        if !is_cloud_pool {
+            return Err(AppError::BadRequest(format!(
+                "pool '{pool_name}' is not a configured cloud pool — nothing to burst onto"
+            )));
+        }
+
+        // Fold the burst policy into the job's config JSON (serde-default field).
+        // The config UPDATE + audit INSERT commit together (I3: one txn/mutation).
+        let mut cfg: JobConfig = serde_json::from_value(config_json)
+            .map_err(|e| AppError::Internal(format!("corrupt job config: {e}")))?;
+        cfg.burst = Some(burst);
+        let new_json = serde_json::to_value(&cfg).map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let mut tx = state.db.begin().await?;
+        sqlx::query("UPDATE jobs SET config = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&new_json)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+             VALUES ($1, 'job.scale', 'job', $2, 'ok', $3)",
+        )
+        .bind(auth.id)
+        .bind(id.to_string())
+        .bind(serde_json::json!({
+            "kind": "burst",
+            "pool_id": burst.pool_id.to_string(),
+            "pool_name": pool_name,
+            "max_instances": burst.max_instances,
+            "max_spend": burst.max_spend,
+            "reason": reason,
+        }))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        effective_burst = Some(burst);
+    }
+
+    // --- Local widen (gated ManageScheduling, already required above) ----------
+    // Minimal + reuse (build plan §2): nudge the job into the free-eligible-slot
+    // draw by waking the scheduler. `select_job` (fair-share) then serves it from
+    // its reservoir on every free eligible slot; a dry reservoir falls back to the
+    // Phase-2 speculative tail re-slice. No bypass of fairness/eligibility.
+    if add_local {
+        state.agents.dispatch.notify_one();
+        widened_local = true;
+        audit(
+            &state,
+            auth.id,
+            "job.scale",
+            id,
+            &format!("kind=add_local reason={reason}"),
+        )
+        .await;
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ScaleResponse {
+            job_id: id,
+            widened_local,
+            burst: effective_burst,
+        }),
+    ))
 }
 
 #[cfg(test)]

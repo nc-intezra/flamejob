@@ -75,6 +75,22 @@ pub async fn compute_eligibility(
     Ok(summarize_grants(&pairs))
 }
 
+/// Server-derived cloud-burst eligibility for a hashlist (v2.7.0 Phase 3).
+///
+/// Burst can push a running job's remaining keyspace + hash material onto rented
+/// third-party GPUs, so the cloud-pool-ineligibility gate must be re-evaluated on
+/// the SCALE/WIDEN path, not only at submit: a sensitive-flagged hashlist is
+/// un-burstable (build plan §2/§5, invariant 1). A burst target is always a cloud
+/// pool by construction, so the gate reduces to the sensitivity flag. Pure, so it
+/// is unit-tested without a DB. `Ok(())` ⇒ may burst; `Err(reason)` ⇒ reject.
+pub fn cloud_burst_allowed(hashlist_sensitive: bool) -> Result<(), &'static str> {
+    if hashlist_sensitive {
+        Err("hashlist is marked sensitive and cannot be bursted to a cloud/marketplace pool")
+    } else {
+        Ok(())
+    }
+}
+
 #[utoipa::path(
     get, path = "/admin/pools", tag = "directory", security(("bearer" = [])),
     responses((status = 200, body = [PoolView]), (status = 403, description = "Missing ManageAgents"))
@@ -225,5 +241,11 @@ mod tests {
         let (owner, pools) = summarize_grants(&[]);
         assert!(owner.is_none());
         assert!(pools.is_empty());
+    }
+
+    #[test]
+    fn sensitive_hashlist_is_unburstable() {
+        assert!(cloud_burst_allowed(false).is_ok());
+        assert!(cloud_burst_allowed(true).is_err());
     }
 }

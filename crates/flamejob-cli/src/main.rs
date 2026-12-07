@@ -254,6 +254,7 @@ async fn main() -> Result<()> {
                         custom_raw: None,
                         arg_mode: Default::default(),
                         fanout: Default::default(),
+                        burst: None,
                     },
                 };
                 let job = client.create_job(&req).await?;

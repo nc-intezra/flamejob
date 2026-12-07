@@ -330,6 +330,17 @@ impl AgentHub {
         g.conns.iter().map(|(id, c)| (*id, c.slots)).collect()
     }
 
+    /// Distinct agents that currently have at least one assigned (running) chunk.
+    /// Used by the cloud scaler to prefer terminating a provably-idle correlated
+    /// burst instance over a busy one (v2.7.0 Phase 3).
+    pub async fn running_task_agents(&self) -> Vec<Uuid> {
+        let g = self.inner.lock().await;
+        let mut agents: Vec<Uuid> = g.assigned.values().copied().collect();
+        agents.sort();
+        agents.dedup();
+        agents
+    }
+
     /// Total concurrent chunk capacity of the fleet right now: free slots plus
     /// slots already busy with assigned tasks. The scheduler uses this to decide
     /// how many of a job's chunks to keep in flight, so one job fans out across
@@ -669,7 +680,13 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
         Some(Ok(Message::Text(t))) => serde_json::from_str::<AgentMsg>(&t).ok(),
         _ => None,
     };
-    let Some(AgentMsg::Hello { name, cert_pem, os }) = hello else {
+    let Some(AgentMsg::Hello {
+        name,
+        cert_pem,
+        os,
+        instance_token,
+    }) = hello
+    else {
         let _ = sink
             .send(Message::Text(reject("expected hello frame")))
             .await;
@@ -720,6 +737,21 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
     .bind(&os)
     .execute(&state.db)
     .await;
+    // Instance↔agent correlation (v2.7.0 Phase 3): a cloud-burst instance echoes
+    // its single-use launch token, so we can tie this now-enrolled agent to its
+    // durable cloud_instances row. A later termination then targets a provably-
+    // idle, correlated instance rather than the oldest guess. Matches on the token
+    // only (never trusts it to grant access — the cert already authenticated).
+    if let Some(token) = instance_token.as_deref().filter(|t| !t.is_empty()) {
+        let _ = sqlx::query(
+            "UPDATE cloud_instances SET agent_id = $1, state = 'running' \
+             WHERE launch_token = $2",
+        )
+        .bind(agent_id)
+        .bind(token)
+        .execute(&state.db)
+        .await;
+    }
     tracing::info!(%agent_id, %name, %os, "agent connected");
 
     while let Some(Ok(msg)) = stream.next().await {

@@ -408,6 +408,12 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
             // Reported so the control plane / dashboard can show an OS-specific
             // status icon. Resolves at build time per target: "linux", "windows", …
             os: std::env::consts::OS.to_string(),
+            // Echo the launch-time cloud correlation token if this agent was
+            // booted by the burst autoscaler (passed as FJ_INSTANCE_TOKEN). On-prem
+            // agents leave it unset; the server treats it as optional.
+            instance_token: std::env::var("FJ_INSTANCE_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
         })
         .await?;
 
