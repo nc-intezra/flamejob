@@ -33,6 +33,17 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Verify tag matches crate version
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          WANT="${TAG#v}"
+          GOT="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="flamejob-server") | .version')"
+          echo "tag=$WANT crate=$GOT"
+          if [ "$WANT" != "$GOT" ]; then
+            echo "::error::tag $TAG implies version $WANT but the crate version is $GOT — move the tag to a commit with the matching version bump (or bump the version) before releasing" >&2
+            exit 1
+          fi
+
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
 
@@ -91,7 +102,10 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.event.inputs.tag || github.ref_name }}"
-          $version = $tag -replace '^v',''
+          $want = $tag -replace '^v',''
+          $got = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'flamejob-agent' }).version
+          if ($want -ne $got) { Write-Error "tag $tag implies $want but crate version is $got"; exit 1 }
+          $version = $got
           $out = "flamejob-agent-$version-x64.msi"
           wix build .\deploy\windows\flamejob-agent.wxs `
             -d "Version=$version" `
