@@ -4,6 +4,51 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-07
+
+Release cut packaging three feature phases already merged to `main`: Phase 1
+re-run/extend (#67), Phase 2 reservoir fan-out (#68) and Phase 3 scale/burst
+(#69). This tag carries no code of its own beyond the version bump.
+
+### Added
+- **Re-run and extend a finished job (`POST /jobs/{id}/rerun`).** Clones a job
+  with overrides into a fresh job rather than mutating the original, and records
+  the ancestry: a new `jobs.parent_job_id` links each clone to the job it was
+  derived from. `GET /jobs/{id}/lineage` walks that chain so a job's full re-run
+  history can be surfaced. (#67)
+- **Fleet-wide fan-out at job start.** Dispatch now fills every eligible agent
+  through a reservoir model and an event-driven `fill_fleet` pass instead of
+  feeding one agent at a time. A speculative tail re-slice re-dispatches the
+  straggling chunks of a nearly-finished job to idle agents so the last chunk no
+  longer gates completion. (#68)
+- **Mid-flight scaling and elastic cloud burst (`POST /jobs/{id}/scale`).** Widen
+  a running job across more local agents, or burst on demand onto cloud GPU
+  instances. Cloud instances are tracked durably in a new `cloud_instances`
+  table with instance↔agent correlation; a per-job burst spend cap bounds cost;
+  and the `hashlists.sensitive` gate keeps flagged hashlists from ever bursting
+  off-prem. (#69)
+- **`config.fanout` dispatch mode (`spread` | `single`).** Selects whether a job
+  spreads across the eligible fleet (default) or pins to a single agent. (#68)
+
+### Changed
+- **Default job dispatch now spreads across the whole eligible fleet.** Jobs
+  previously under-subscribed the fleet, leaving eligible agents idle; dispatch
+  now fans out by default. Set `config.fanout = single` to opt back in to the
+  pre-v2.7.0 one-chunk-at-a-time behaviour. This is the only default-behaviour
+  change in the release. (#68)
+
+### Fixed
+- **`MIN_RUN_SECS` scheduler guard now measures real run time.** The guard
+  compared against `tasks.updated_at`, which every telemetry frame bumped, so the
+  minimum-runtime check was effectively dead. It now measures a new
+  `tasks.started_at`, stamped once on the → `running` transition. (#68)
+
+### Database
+- New migrations `0014_job_lineage` (`jobs.parent_job_id` + lineage index),
+  `0015_speculative_chunks` (speculative tail chunks and `tasks.started_at`) and
+  `0016_cloud_instances` (durable cloud-burst instance tracking and the
+  `hashlists.sensitive` gate).
+
 ## [2.6.0] - 2026-12-06
 
 ### Added
