@@ -4,6 +4,18 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] - 2026-12-09
+
+### Fixed
+- **Dashboard Save works cross-origin again: `PUT` added to the API CORS policy.**
+  The CORS `allow_methods` list omitted `PUT`, so the browser's preflight blocked
+  every cross-origin `PUT` and the dashboard surfaced a bare "failed to fetch".
+  This broke directory config Save (`PUT /admin/directory/config`), directory
+  quotas (`PUT /admin/directory/quotas`), and Sitewide settings Save
+  (`PUT /admin/site-settings`) — while `GET`/`POST` operations (including
+  directory Enable/Disable/Test) kept working, so only "Save" failed. Added
+  `Method::PUT` to the allowlist. (#72)
+
 ## [2.7.0] - 2026-12-07
 
 Release cut packaging three feature phases already merged to `main`: Phase 1
