@@ -1579,7 +1579,7 @@ function renderAdmin(){
   if(can("manage_users")){
     h += `<form class="form" id="userForm"><div class="row"><strong>Create a user</strong></div>
       <div class="row"><input id="nuUser" placeholder="username" /><input id="nuPass" type="password" placeholder="password" /></div>
-      <div class="roles">`+ALL_ROLES.map(r=>`<label><input type="checkbox" value="${r}" class="nuRole" /> ${r}</label>`).join("")+`</div>
+      <div class="roles">`+ALL_ROLES.filter(r=>r!=="superadmin"||S.roles.includes("superadmin")).map(r=>`<label><input type="checkbox" value="${r}" class="nuRole" /> ${r}</label>`).join("")+`</div>
       <div class="row"><button class="go" type="submit">Create user</button></div>
       <div class="result" id="userOut"></div></form>`;
   }

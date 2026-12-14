@@ -96,6 +96,20 @@ pub fn roles_have(roles: &[Role], cap: Capability) -> bool {
     roles.iter().any(|r| r.has(cap))
 }
 
+/// Whether a caller holding the `granter` roles may assign `target` to a user.
+///
+/// `ManageUsers` alone lets a caller create accounts, but it must not let them
+/// hand out more authority than they hold: only a superadmin may grant the
+/// superadmin role. Every other role stays grantable by anyone who can manage
+/// users. Checked server-side in `create_user`; the dashboard mirrors it only to
+/// hide the option.
+pub fn can_grant_role(granter: &[Role], target: Role) -> bool {
+    match target {
+        Role::Superadmin => granter.contains(&Role::Superadmin),
+        Role::Admin | Role::Operator | Role::Viewer => true,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobState {
@@ -149,6 +163,29 @@ impl JobState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_superadmin_grants_superadmin() {
+        // An admin can manage users but cannot mint a superadmin.
+        assert!(Role::Admin.has(Capability::ManageUsers));
+        assert!(!can_grant_role(&[Role::Admin], Role::Superadmin));
+        assert!(!can_grant_role(
+            &[Role::Admin, Role::Operator],
+            Role::Superadmin
+        ));
+        assert!(!can_grant_role(&[], Role::Superadmin));
+        // A superadmin can, alone or alongside other roles.
+        assert!(can_grant_role(&[Role::Superadmin], Role::Superadmin));
+        assert!(can_grant_role(
+            &[Role::Viewer, Role::Superadmin],
+            Role::Superadmin
+        ));
+        // Every other role is unaffected.
+        for target in [Role::Admin, Role::Operator, Role::Viewer] {
+            assert!(can_grant_role(&[Role::Admin], target));
+            assert!(can_grant_role(&[Role::Superadmin], target));
+        }
+    }
 
     #[test]
     fn rbac_matches_spec() {

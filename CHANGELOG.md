@@ -4,6 +4,18 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **An admin can no longer create a superadmin.** `POST /admin/users` checked
+  only `ManageUsers`, so an admin could create an account with the superadmin
+  role and so obtain every capability admins are denied (submit jobs, view
+  plaintext, manage the directory). The server now refuses any request that
+  grants superadmin unless the caller is a superadmin (`403`), before anything is
+  written, and records the refused attempt in `audit_events`
+  (`user.create` / `denied`). The dashboard's create-user form no longer offers
+  the superadmin role to non-superadmins. Existing accounts are not changed.
+
 ## [2.7.1] - 2026-12-09
 
 ### Fixed
