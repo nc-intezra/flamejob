@@ -1536,6 +1536,11 @@ async fn job_diagnosis(
             texts.push(&c.error);
         }
     }
+    // A job archived before v2.7.3 is in `error` with no stored text at all:
+    // give it the same "cause not recorded" fallback as the bare legacy error.
+    if texts.is_empty() && st == "error" {
+        texts.push("chunk failed after retries");
+    }
     let diagnoses = if texts.is_empty() {
         Vec::new()
     } else {

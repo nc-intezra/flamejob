@@ -4,9 +4,11 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.7.3] - 2026-12-14
 
-Shows why a job failed, and what to try. Migration 0017.
+Shows why a job failed, and what to try (#79). Errored jobs used to say only
+"chunk failed after retries"; they now carry hashcat's exit code and output, and
+the dashboard explains the likely cause. **Migration 0017.**
 
 ### Added
 - **Error diagnosis on the dashboard.** A job in the `error` state shows its state
@@ -39,10 +41,16 @@ Shows why a job failed, and what to try. Migration 0017.
   failed and retried.
 - Hash material that hashcat quotes in parse errors (`… on line N (HASH): …`) is
   redacted before an error is stored or shown.
+- A job archived by "Clear finished" before this release has no stored error; its
+  diagnosis now shows the "cause not recorded" guidance instead of nothing.
 
-### Notes
+### Upgrade notes
+- Upgrade the agents as well as the server: only v2.7.3 agents send the reason a
+  chunk failed. Older agents keep working; their failures show without detail.
+- Jobs that failed before the upgrade keep the bare error and show "the cause was
+  not recorded". Run them again to see the cause.
 - Protocol changes are additive and optional: old agents still work with a new
-  server (their failures show without detail), and new agents with an old server.
+  server, and new agents with an old server.
 - "Clear finished" now copies a job's error into `job_history`.
 
 ## [2.7.2] - 2026-12-13
