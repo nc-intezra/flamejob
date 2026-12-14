@@ -76,6 +76,15 @@ impl std::fmt::Display for SizingUnavailable {
 }
 impl std::error::Error for SizingUnavailable {}
 
+/// The job error recorded when a chunk fails on every attempt (pure). Keeps the
+/// old leading phrase so existing searches and alerts still match it.
+fn chunk_failure_message(attempts: u32, reason: &str) -> String {
+    format!(
+        "chunk failed after retries ({attempts} attempt{}); last error: {reason}",
+        if attempts == 1 { "" } else { "s" }
+    )
+}
+
 /// What to do with a job whose keyspace could not be determined (pure).
 #[derive(Debug, PartialEq, Eq)]
 enum SizingOutcome {
@@ -354,7 +363,7 @@ impl Scheduler {
                 "UPDATE jobs SET state = 'error', error = $2, finished_at = now() WHERE id = $1",
             )
             .bind(job_id)
-            .bind(e.to_string())
+            .bind(flamejob_core::redact_error(&e.to_string()))
             .execute(&self.state.db)
             .await;
             self.cleanup(job_id).await;
@@ -1139,7 +1148,9 @@ impl Scheduler {
                 // back to pending. dispatch_hw does NOT rewind (monotonic) — the
                 // range stays owned, preserving I1 (no skip).
                 let _ = self.set_task(task_id, "pending").await;
-                self.handle_chunk_failure(job_id, task_id).await;
+                let reason = format!("the chunk could not be started: {e}");
+                self.handle_chunk_failure(job_id, task_id, Some(reason))
+                    .await;
                 false
             }
         }
@@ -1526,7 +1537,11 @@ impl Scheduler {
         mut rx: mpsc::Receiver<StatusUpdate>,
     ) {
         let mut last = TaskState::Running;
+        let mut last_error: Option<String> = None;
         while let Some(u) = rx.recv().await {
+            if let Some(e) = &u.error {
+                last_error = Some(e.clone());
+            }
             let _ = sqlx::query(
                 "UPDATE tasks SET progress = $1, speed = $2, state = $3::task_state, updated_at = now() WHERE id = $4",
             )
@@ -1569,10 +1584,16 @@ impl Scheduler {
             });
             last = u.state;
         }
-        self.finalize_chunk(job_id, task_id, last).await;
+        self.finalize_chunk(job_id, task_id, last, last_error).await;
     }
 
-    async fn finalize_chunk(self: &Arc<Self>, job_id: Uuid, task_id: Uuid, last: TaskState) {
+    async fn finalize_chunk(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        task_id: Uuid,
+        last: TaskState,
+        error: Option<String>,
+    ) {
         // This chunk is no longer running.
         self.inflight.lock().await.remove(&task_id);
         self.progress.lock().await.remove(&task_id);
@@ -1642,12 +1663,31 @@ impl Scheduler {
             }
             // else: the tick loop fills the next pending chunk into the free slot.
         } else {
-            self.handle_chunk_failure(job_id, task_id).await;
+            self.handle_chunk_failure(job_id, task_id, error).await;
         }
     }
 
     /// Retry a failed chunk, or fail the whole job once retries are exhausted.
-    async fn handle_chunk_failure(self: &Arc<Self>, job_id: Uuid, task_id: Uuid) {
+    /// `error` is why this attempt failed, when known; it is kept on the chunk
+    /// (for the job's diagnosis) and becomes part of the job's error.
+    async fn handle_chunk_failure(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        task_id: Uuid,
+        error: Option<String>,
+    ) {
+        let reason = error.unwrap_or_else(|| "no reason was reported".to_string());
+        let _ = sqlx::query(
+            "UPDATE tasks SET last_error = $2, failures = failures + 1, \
+               last_error_agent = CASE WHEN $3 THEN COALESCE(last_error_agent, 'this server') \
+                                       ELSE last_error_agent END \
+             WHERE id = $1",
+        )
+        .bind(task_id)
+        .bind(&reason)
+        .bind(!self.remote_fleet)
+        .execute(&self.state.db)
+        .await;
         let attempts = {
             let mut m = self.retries.lock().await;
             let e = m.entry(task_id).or_insert(0);
@@ -1656,12 +1696,12 @@ impl Scheduler {
         };
         if attempts <= self.max_retries {
             let _ = self.set_task(task_id, "pending").await; // re-run this chunk
-            tracing::warn!(%job_id, %task_id, attempts, "chunk failed; retrying");
+            tracing::warn!(%job_id, %task_id, attempts, %reason, "chunk failed; retrying");
         } else {
             let _ = self.set_task(task_id, "failed").await;
             self.cancel_inflight_for(job_id).await;
-            self.set_job_terminal(job_id, "error", Some("chunk failed after retries"))
-                .await;
+            let msg = chunk_failure_message(attempts, &reason);
+            self.set_job_terminal(job_id, "error", Some(&msg)).await;
         }
     }
 
@@ -1946,6 +1986,19 @@ async fn file_path(db: &flamejob_db::Db, id: Uuid) -> anyhow::Result<Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chunk_failure_message_keeps_prefix_and_reason() {
+        let m = super::chunk_failure_message(
+            3,
+            "hashcat exited with exit code 255 (error):\nNo hashes loaded.",
+        );
+        assert!(
+            m.starts_with("chunk failed after retries (3 attempts); last error: hashcat exited")
+        );
+        assert!(m.ends_with("No hashes loaded."));
+        assert!(super::chunk_failure_message(1, "x").contains("(1 attempt)"));
+    }
+
     use super::{plan_chunks, project_eta, sizing_outcome, SizingOutcome, MAX_SIZING_FAILURES};
 
     #[test]

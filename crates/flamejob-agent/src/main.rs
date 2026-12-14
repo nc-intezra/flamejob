@@ -547,8 +547,19 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
                 let server = args.server.clone();
                 let cert = cert_pem.clone();
                 tokio::spawn(async move {
-                    let value = compute_keyspace(&runner, &server, &cert, &task, &data_dir).await;
-                    out_tx.send(AgentMsg::Keyspace { req_id, value }).await.ok();
+                    let (value, error) =
+                        match compute_keyspace(&runner, &server, &cert, &task, &data_dir).await {
+                            Ok(v) => (v, None),
+                            Err(e) => (0, Some(e)),
+                        };
+                    out_tx
+                        .send(AgentMsg::Keyspace {
+                            req_id,
+                            value,
+                            error,
+                        })
+                        .await
+                        .ok();
                 });
             }
             ServerMsg::Assign { task } => {
@@ -590,16 +601,19 @@ async fn compute_keyspace(
     cert_pem: &str,
     task: &AgentTask,
     data_dir: &Path,
-) -> u64 {
+) -> std::result::Result<u64, String> {
     let (primary, secondary, rules) = match resolve_task(server, cert_pem, data_dir, task).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "keyspace file fetch failed");
-            return 0;
+            return Err(format!("keyspace file fetch: {e}"));
         }
     };
     let rt = runner_task(task, data_dir, primary, secondary, rules);
-    runner.keyspace(&rt).await.unwrap_or(0)
+    runner.keyspace(&rt).await.map_err(|e| {
+        tracing::warn!(error = %e, "keyspace probe failed");
+        e.to_string()
+    })
 }
 
 /// Ensure a wordlist/rule file is present locally, downloading it from the
@@ -745,7 +759,13 @@ async fn run_task(
     let mut fan_states: std::collections::HashMap<u32, gpu::FanState> =
         std::collections::HashMap::new();
     let mut overheated = false;
+    // Why the run failed, if it did: hashcat's exit code + output (from the
+    // runner) or the overheat reason. Sent with TaskDone.
+    let mut last_error: Option<String> = None;
     while let Some(u) = rx.recv().await {
+        if u.error.is_some() {
+            last_error = u.error.clone();
+        }
         out_tx
             .send(AgentMsg::Progress {
                 task_id,
@@ -781,6 +801,7 @@ async fn run_task(
                         let _ = runner.cancel(handle).await;
                     }
                     last = TaskState::Failed;
+                    last_error = Some(format!("overheat protection: {reason}; task stopped"));
                     overheated = true;
                 }
             }
@@ -821,6 +842,11 @@ async fn run_task(
         .send(AgentMsg::TaskDone {
             task_id,
             state: state_str(last).into(),
+            error: if last == TaskState::Done {
+                None
+            } else {
+                last_error
+            },
         })
         .await
         .ok();

@@ -736,6 +736,55 @@ pub struct LineageView {
     pub children: Vec<LineageEntry>,
 }
 
+/// One likely cause of a job failure (GET /jobs/{id}/diagnosis).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiagnosisEntry {
+    /// Stable id of the cause, e.g. `hash_format`, `out_of_memory`, `unknown`.
+    pub code: String,
+    pub title: String,
+    /// What this usually means.
+    pub cause: String,
+    /// Things to try, most likely first.
+    pub fixes: Vec<String>,
+}
+
+/// A chunk of the job that failed at least once.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ChunkFailure {
+    pub task_id: Uuid,
+    pub keyspace_offset: i64,
+    pub keyspace_len: i64,
+    #[schema(value_type = String)]
+    pub state: TaskState,
+    /// Failed attempts of this chunk.
+    pub failures: i32,
+    /// Agent that reported the last failure (or "this server"), when known.
+    pub agent: Option<String>,
+    /// The last failure: hashcat's exit code and output, or the agent's reason.
+    pub error: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Why a job failed, and what to try (GET /jobs/{id}/diagnosis). Hash material
+/// in hashcat's output is redacted before it is stored.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct JobDiagnosis {
+    pub job_id: Uuid,
+    pub name: String,
+    #[schema(value_type = String)]
+    pub state: JobState,
+    /// True when the job was cleared from the queue: only its job-level error is
+    /// kept, not per-chunk detail.
+    pub archived: bool,
+    /// The job's recorded error, if any.
+    pub error: Option<String>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Chunks that failed at least once, most recent first.
+    pub chunks: Vec<ChunkFailure>,
+    /// Likely causes, most specific first. Empty when nothing failed.
+    pub diagnoses: Vec<DiagnosisEntry>,
+}
+
 /// Per-group fair-share weight + quotas (PR3). Omit a group to use defaults
 /// (weight 100, no floor, no ceiling, no submit cap).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -923,6 +972,9 @@ impl Event {
         RerunResponse,
         LineageEntry,
         LineageView,
+        DiagnosisEntry,
+        ChunkFailure,
+        JobDiagnosis,
         Problem,
         Event,
         DeviceView,

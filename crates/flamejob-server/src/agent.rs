@@ -59,7 +59,7 @@ struct HubInner {
     /// Chunk tasks waiting for a free agent slot.
     queue: VecDeque<QueuedTask>,
     /// Outstanding keyspace probes.
-    ks_waiters: HashMap<Uuid, oneshot::Sender<u64>>,
+    ks_waiters: HashMap<Uuid, oneshot::Sender<Result<u64, String>>>,
     /// Connected agents currently in an error condition (last frame was an
     /// `Error`); cleared when they re-report `Ready` or reconnect.
     errored: HashSet<Uuid>,
@@ -134,7 +134,7 @@ impl AgentHub {
     /// Mark an agent gone; fail its in-flight tasks so the scheduler retries.
     async fn disconnect(&self, agent_id: Uuid) {
         let mut g = self.inner.lock().await;
-        g.conns.remove(&agent_id);
+        let name = g.conns.remove(&agent_id).map(|c| c.name);
         g.errored.remove(&agent_id);
         let orphaned: Vec<Uuid> = g
             .assigned
@@ -153,6 +153,10 @@ impl AgentHub {
                     eta: None,
                     state: TaskState::Failed,
                     device_speeds: Vec::new(),
+                    error: Some(format!(
+                        "agent {} disconnected while running this chunk",
+                        name.as_deref().unwrap_or("(unknown)")
+                    )),
                 });
             }
         }
@@ -297,7 +301,10 @@ impl AgentHub {
     }
 
     /// Ask any ready agent to compute a keyspace. None if no agent is free.
-    async fn keyspace_probe(&self, task: AgentTask) -> Option<oneshot::Receiver<u64>> {
+    async fn keyspace_probe(
+        &self,
+        task: AgentTask,
+    ) -> Option<oneshot::Receiver<Result<u64, String>>> {
         let mut g = self.inner.lock().await;
         let (&agent_id, _) = g.conns.iter().find(|(_, c)| c.slots > 0)?;
         let tx = g.conns.get(&agent_id)?.tx.clone();
@@ -313,9 +320,14 @@ impl AgentHub {
         Some(orx)
     }
 
-    async fn fulfill_keyspace(&self, req_id: Uuid, value: u64) {
+    /// `error` is the agent's reason when its probe failed (newer agents);
+    /// older agents report a bare 0, which the scheduler treats as unknown.
+    async fn fulfill_keyspace(&self, req_id: Uuid, value: u64, error: Option<String>) {
         if let Some(tx) = self.inner.lock().await.ks_waiters.remove(&req_id) {
-            let _ = tx.send(value);
+            let _ = tx.send(match error {
+                Some(e) => Err(e),
+                None => Ok(value),
+            });
         }
     }
 
@@ -438,7 +450,12 @@ impl Runner for RemoteRunner {
         // honestly (no answer).
         match self.hub.keyspace_probe(at).await {
             Some(rx) => match tokio::time::timeout(self.keyspace_timeout, rx).await {
-                Ok(Ok(v)) => Ok(v),
+                Ok(Ok(Ok(v))) => Ok(v),
+                // The agent answered with a reason (hashcat's own message).
+                Ok(Ok(Err(e))) => Err(flamejob_core::Error::Runner(format!(
+                    "the agent's keyspace probe failed: {}",
+                    flamejob_core::redact_error(&e)
+                ))),
                 _ => Err(flamejob_core::Error::Runner(KEYSPACE_NO_ANSWER.into())),
             },
             None => Err(flamejob_core::Error::Runner(KEYSPACE_NO_AGENT_FREE.into())),
@@ -787,7 +804,11 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
 async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, msg: AgentMsg) {
     match msg {
         AgentMsg::Ready { slots } => state.agents.set_ready(agent_id, slots).await,
-        AgentMsg::Keyspace { req_id, value } => state.agents.fulfill_keyspace(req_id, value).await,
+        AgentMsg::Keyspace {
+            req_id,
+            value,
+            error,
+        } => state.agents.fulfill_keyspace(req_id, value, error).await,
         AgentMsg::Progress {
             task_id,
             progress,
@@ -806,6 +827,7 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
                         eta,
                         state: parse_task_state(&st),
                         device_speeds: Vec::new(),
+                        error: None,
                     })
                     .await;
             }
@@ -821,8 +843,16 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
             // Tag the devices with this agent so they cascade-delete with it.
             crate::telemetry::record(state, &devices, Some(agent_id)).await;
         }
-        AgentMsg::TaskDone { task_id, state: st } => {
+        AgentMsg::TaskDone {
+            task_id,
+            state: st,
+            error,
+        } => {
             let ts = parse_task_state(&st);
+            let error = error.map(|e| flamejob_core::redact_error(&e));
+            if error.is_some() {
+                record_error_agent(state, task_id, agent_name).await;
+            }
             if let Some(sink) = state.agents.sink_for(task_id).await {
                 let _ = sink
                     .send(StatusUpdate {
@@ -833,6 +863,7 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
                         eta: None,
                         state: ts,
                         device_speeds: Vec::new(),
+                        error,
                     })
                     .await;
             }
@@ -842,6 +873,7 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
             tracing::warn!(%agent_id, ?task_id, %message, "agent reported error");
             state.agents.mark_error(agent_id).await;
             if let Some(task_id) = task_id {
+                record_error_agent(state, task_id, agent_name).await;
                 if let Some(sink) = state.agents.sink_for(task_id).await {
                     let _ = sink
                         .send(StatusUpdate {
@@ -852,6 +884,7 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
                             eta: None,
                             state: TaskState::Failed,
                             device_speeds: Vec::new(),
+                            error: Some(flamejob_core::redact_error(&message)),
                         })
                         .await;
                 }
@@ -860,6 +893,16 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
         }
         AgentMsg::Hello { .. } => {}
     }
+}
+
+/// Note which agent reported a chunk's failure (the scheduler stores the
+/// reason itself, from the status update). Best-effort.
+async fn record_error_agent(state: &AppState, task_id: Uuid, agent_name: &str) {
+    let _ = sqlx::query("UPDATE tasks SET last_error_agent = $2 WHERE id = $1")
+        .bind(task_id)
+        .bind(agent_name)
+        .execute(&state.db)
+        .await;
 }
 
 async fn import_cracked(

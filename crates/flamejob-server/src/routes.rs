@@ -128,6 +128,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/:id", get(get_job).patch(patch_job))
         .route("/jobs/:id/rerun", post(rerun_job))
         .route("/jobs/:id/lineage", get(job_lineage))
+        .route("/jobs/:id/diagnosis", get(job_diagnosis))
         .route("/jobs/:id/tasks", get(list_job_tasks))
         .route("/jobs/:id/pause", post(pause_job))
         .route("/jobs/:id/resume", post(resume_job))
@@ -1340,11 +1341,12 @@ async fn clear_finished_jobs(
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO job_history \
-           (id, name, hashlist_id, owner_user_id, attack_mode, state, created_at, finished_at) \
-         SELECT id, name, hashlist_id, owner_user_id, attack_mode, state, created_at, finished_at \
+           (id, name, hashlist_id, owner_user_id, attack_mode, state, created_at, finished_at, error) \
+         SELECT id, name, hashlist_id, owner_user_id, attack_mode, state, created_at, finished_at, error \
          FROM jobs WHERE state IN ('completed','exhausted','cancelled','error') \
          ON CONFLICT (id) DO UPDATE SET \
-           state = EXCLUDED.state, finished_at = EXCLUDED.finished_at, archived_at = now()",
+           state = EXCLUDED.state, finished_at = EXCLUDED.finished_at, error = EXCLUDED.error, \
+           archived_at = now()",
     )
     .execute(&mut *tx)
     .await?;
@@ -1443,6 +1445,120 @@ async fn get_job(
         v.running_agents = names.clone();
     }
     Ok(Json(v))
+}
+
+/// GET /jobs/{id}/diagnosis — why a job failed and what to try.
+///
+/// Reads the job's error and the last failure of each chunk that failed (the
+/// runner keeps hashcat's exit code and last output lines, hash material
+/// redacted), and runs them through `flamejob_core::diagnose`. Works for jobs in
+/// the live queue and for cleared (archived) jobs; an archived job keeps only
+/// its job-level error. Requires `ViewJobs`.
+#[utoipa::path(
+    get, path = "/jobs/{id}/diagnosis", tag = "jobs", security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "Job id")),
+    responses(
+        (status = 200, body = flamejob_api::JobDiagnosis),
+        (status = 403, description = "Missing ViewJobs"),
+        (status = 404, description = "Not found")
+    )
+)]
+async fn job_diagnosis(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<flamejob_api::JobDiagnosis>, AppError> {
+    auth.require(Capability::ViewJobs)?;
+    type Head = (
+        String,
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+    );
+    let head: Option<Head> = sqlx::query_as(
+        "SELECT name, state::text, error, finished_at, false FROM jobs WHERE id = $1 \
+         UNION ALL \
+         SELECT name, state::text, error, finished_at, true FROM job_history \
+          WHERE id = $1 AND id NOT IN (SELECT id FROM jobs) \
+         LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (name, st, error, finished_at, archived) =
+        head.ok_or_else(|| AppError::NotFound("job not found".into()))?;
+
+    type Row = (
+        Uuid,
+        i64,
+        i64,
+        String,
+        i32,
+        Option<String>,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    );
+    let rows: Vec<Row> = if archived {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT id, keyspace_offset, keyspace_len, state::text, failures, last_error_agent, \
+                    last_error, updated_at \
+               FROM tasks WHERE job_id = $1 AND last_error IS NOT NULL \
+              ORDER BY updated_at DESC LIMIT 50",
+        )
+        .bind(id)
+        .fetch_all(&state.db)
+        .await?
+    };
+    let chunks: Vec<flamejob_api::ChunkFailure> = rows
+        .into_iter()
+        .map(|r| flamejob_api::ChunkFailure {
+            task_id: r.0,
+            keyspace_offset: r.1,
+            keyspace_len: r.2,
+            state: parse_task_state(&r.3),
+            failures: r.4,
+            agent: r.5,
+            error: r.6,
+            updated_at: r.7,
+        })
+        .collect();
+
+    // Diagnose the job error together with every distinct chunk error.
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(e) = error.as_deref() {
+        texts.push(e);
+    }
+    for c in &chunks {
+        if !texts.contains(&c.error.as_str()) {
+            texts.push(&c.error);
+        }
+    }
+    let diagnoses = if texts.is_empty() {
+        Vec::new()
+    } else {
+        flamejob_core::diagnose(&texts.join("\n"))
+            .into_iter()
+            .map(|d| flamejob_api::DiagnosisEntry {
+                code: d.code,
+                title: d.title,
+                cause: d.cause,
+                fixes: d.fixes,
+            })
+            .collect()
+    };
+    Ok(Json(flamejob_api::JobDiagnosis {
+        job_id: id,
+        name,
+        state: parse_job_state(&st),
+        archived,
+        error,
+        finished_at,
+        chunks,
+        diagnoses,
+    }))
 }
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]

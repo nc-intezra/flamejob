@@ -164,7 +164,80 @@ fn parse_status(line: &str, task_id: Uuid) -> Option<StatusUpdate> {
         eta,
         state: status_to_task_state(s.status),
         device_speeds,
+        error: None,
     })
+}
+
+/// How many of hashcat's last output lines are kept to explain a failure.
+const TAIL_LINES: usize = 25;
+/// Longest single line kept (hashcat's kernel-build dumps can be huge).
+const TAIL_LINE_MAX: usize = 400;
+
+/// A bounded buffer of the last lines hashcat printed that were not status JSON.
+#[derive(Default)]
+struct OutputTail(std::collections::VecDeque<String>);
+
+impl OutputTail {
+    fn push(&mut self, line: &str) {
+        let l = line.trim_end();
+        if l.trim().is_empty() {
+            return;
+        }
+        let l: String = if l.chars().count() > TAIL_LINE_MAX {
+            let mut t: String = l.chars().take(TAIL_LINE_MAX).collect();
+            t.push('…');
+            t
+        } else {
+            l.to_string()
+        };
+        if self.0.len() == TAIL_LINES {
+            self.0.pop_front();
+        }
+        self.0.push_back(l);
+    }
+    fn text(&self) -> String {
+        self.0.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// The task state a finished hashcat process implies, and the reason when it
+/// failed. `code` is None when the process was ended by a signal. hashcat exits
+/// 0 when all hashes cracked and 1 when the keyspace is exhausted: both mean the
+/// chunk was searched. Anything else is a failure, explained with the exit code
+/// and the last lines hashcat printed (hash material redacted).
+pub fn exit_outcome(
+    code: Option<i32>,
+    signal: Option<i32>,
+    tail: &str,
+) -> (TaskState, Option<String>) {
+    let head = match code {
+        Some(0) | Some(1) => return (TaskState::Done, None),
+        Some(c) => format!(
+            "hashcat exited with exit code {c} ({})",
+            flamejob_core::hashcat_exit_meaning(c)
+        ),
+        None => match signal {
+            Some(s) => format!("hashcat was terminated by signal {s}"),
+            None => "hashcat was terminated by a signal".to_string(),
+        },
+    };
+    let tail = flamejob_core::redact_error(tail.trim());
+    let msg = if tail.is_empty() {
+        format!("{head}; it printed nothing")
+    } else {
+        format!("{head}:\n{tail}")
+    };
+    (TaskState::Failed, Some(msg))
+}
+
+#[cfg(unix)]
+fn exit_signal(st: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    st.signal()
+}
+#[cfg(not(unix))]
+fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
 
 #[async_trait]
@@ -187,9 +260,25 @@ impl Runner for LocalRunner {
             .await
             .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
         let s = String::from_utf8_lossy(&output.stdout);
-        s.trim()
-            .parse::<u64>()
-            .map_err(|e| flamejob_core::Error::Runner(e.to_string()))
+        s.trim().parse::<u64>().map_err(|_| {
+            // Say what hashcat said, not just that its output wasn't a number.
+            let mut tail = OutputTail::default();
+            for l in s
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                tail.push(l);
+            }
+            let (_, msg) = exit_outcome(
+                output.status.code().filter(|c| *c > 1).or(Some(255)),
+                exit_signal(&output.status),
+                &tail.text(),
+            );
+            flamejob_core::Error::Runner(format!(
+                "keyspace probe failed: {}",
+                msg.unwrap_or_default()
+            ))
+        })
     }
 
     async fn start(&self, task: &RunnerTask, tx: StatusSink) -> Result<RunHandle> {
@@ -208,28 +297,83 @@ impl Runner for LocalRunner {
         let mut child = Command::new(&self.hashcat_bin)
             .args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| flamejob_core::Error::Runner("no stdout".into()))?;
+        let stderr = child.stderr.take();
         let task_id = task.task_id;
         self.children.lock().await.insert(task_id, child);
+
+        // hashcat's errors go to stderr (and a few to stdout); keep the last
+        // lines of both so a failed chunk can say why it failed.
+        let tail = Arc::new(Mutex::new(OutputTail::default()));
+        let err_reader = stderr.map(|se| {
+            let tail = tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(se).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tail.lock().await.push(&line);
+                }
+            })
+        });
 
         let children = self.children.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut last = TaskState::Running;
+            let mut last_progress = 0.0;
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(update) = parse_status(&line, task_id) {
+                    last = update.state;
+                    last_progress = update.progress;
                     let _ = tx.send(update).await;
+                } else {
+                    tail.lock().await.push(&line);
                 }
             }
-            // stdout closed => process finished; reap it.
-            if let Some(mut child) = children.lock().await.remove(&task_id) {
-                let _ = child.wait().await;
+            // stdout closed => process finished; reap it. A cancelled task was
+            // already removed (and killed) by cancel(), so there is nothing to
+            // report for it.
+            let Some(mut child) = children.lock().await.remove(&task_id) else {
+                return;
+            };
+            let status = child.wait().await;
+            if let Some(h) = err_reader {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
             }
+            let (state, error) = match &status {
+                Ok(st) => exit_outcome(st.code(), exit_signal(st), &tail.lock().await.text()),
+                Err(e) => (
+                    TaskState::Failed,
+                    Some(format!("could not read hashcat's exit status: {e}")),
+                ),
+            };
+            if state == TaskState::Done && last == TaskState::Done {
+                return; // hashcat already reported its final status
+            }
+            if state == TaskState::Failed {
+                tracing::warn!(%task_id, error = error.as_deref().unwrap_or(""), "hashcat run failed");
+            }
+            let _ = tx
+                .send(StatusUpdate {
+                    task_id,
+                    progress: if state == TaskState::Done {
+                        1.0
+                    } else {
+                        last_progress
+                    },
+                    speed: 0,
+                    recovered: 0,
+                    eta: None,
+                    state,
+                    device_speeds: Vec::new(),
+                    error,
+                })
+                .await;
         });
         Ok(RunHandle { task_id })
     }
@@ -314,6 +458,40 @@ mod tests {
         let hi = args.iter().position(|a| a == "/tmp/hashes").unwrap();
         assert_eq!(args[hi + 1], "/tmp/left.txt");
         assert_eq!(args[hi + 2], "/tmp/right.txt");
+    }
+
+    #[test]
+    fn exit_codes_map_to_outcomes() {
+        assert_eq!(exit_outcome(Some(0), None, "").0, TaskState::Done);
+        assert_eq!(exit_outcome(Some(1), None, "").0, TaskState::Done);
+        let (st, e) = exit_outcome(Some(255), None, "No hashes loaded.");
+        assert_eq!(st, TaskState::Failed);
+        let e = e.unwrap();
+        assert!(
+            e.starts_with("hashcat exited with exit code 255 (error)"),
+            "{e}"
+        );
+        assert!(e.ends_with("No hashes loaded."), "{e}");
+        let (_, e) = exit_outcome(None, Some(9), "");
+        assert_eq!(
+            e.unwrap(),
+            "hashcat was terminated by signal 9; it printed nothing"
+        );
+    }
+
+    #[test]
+    fn failure_text_is_redacted_and_bounded() {
+        let mut t = OutputTail::default();
+        for i in 0..100 {
+            t.push(&format!("line {i}"));
+        }
+        t.push("Hashfile 'h' on line 7 (deadbeef): Token length exception");
+        let txt = t.text();
+        assert_eq!(txt.lines().count(), TAIL_LINES);
+        let (_, e) = exit_outcome(Some(255), None, &txt);
+        let e = e.unwrap();
+        assert!(!e.contains("deadbeef"));
+        assert!(e.contains("on line 7 (…): Token length exception"));
     }
 
     #[test]
