@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/docs", get(api_docs))
+        .route("/docs/rapidoc.js", get(rapidoc_js))
         .route("/devices", get(list_devices))
         .route("/devices/:name/history", get(device_history))
         .route("/agents", get(crate::agent::list_agents))
@@ -190,6 +191,26 @@ fn cors_layer(state: &AppState) -> CorsLayer {
 /// Interactive, browseable API reference (RapiDoc) bound to `/openapi.json`.
 async fn api_docs() -> Html<&'static str> {
     Html(include_str!("web/docs.html"))
+}
+
+/// RapiDoc 9.3.4 (MIT), vendored so `/docs` works on networks with no route to
+/// a public CDN. Pinned by file name; see `web/vendor/` for its license notices.
+const RAPIDOC_JS: &str = include_str!("web/vendor/rapidoc-9.3.4.min.js");
+
+/// Serve the vendored RapiDoc bundle that `web/docs.html` loads as a module.
+/// The content is fixed per release, so browsers may cache it for a day.
+async fn rapidoc_js() -> impl axum::response::IntoResponse {
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        RAPIDOC_JS,
+    )
 }
 
 // ---- meta ----
@@ -2595,4 +2616,37 @@ async fn list_job_tasks(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod docs_page_tests {
+    /// `/docs` must work on an air-gapped network: no script, stylesheet or
+    /// font may be fetched from another origin.
+    #[test]
+    fn docs_page_loads_nothing_from_the_internet() {
+        let html = include_str!("web/docs.html");
+        for needle in [
+            "src=\"http",
+            "href=\"http",
+            "src='http",
+            "href='http",
+            "//unpkg",
+            "//cdn",
+        ] {
+            assert!(
+                !html.contains(needle),
+                "docs.html references an external URL ({needle})"
+            );
+        }
+        assert!(html.contains("src=\"./docs/rapidoc.js\""));
+    }
+
+    #[test]
+    fn vendored_rapidoc_is_present() {
+        assert!(
+            super::RAPIDOC_JS.len() > 100_000,
+            "vendored RapiDoc bundle looks truncated"
+        );
+        assert!(super::RAPIDOC_JS.contains("rapi-doc"));
+    }
 }
