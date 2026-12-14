@@ -56,6 +56,42 @@ struct EtaState {
 }
 
 /// EMA weight for a fresh rate sample (vs. the retained smoothed rate).
+/// How many times a job's keyspace probe may go unanswered (or come back as 0)
+/// before the job is failed. Waiting for a free agent does not count.
+const MAX_SIZING_FAILURES: u32 = 3;
+
+/// A fleet job could not be sized, so it must not be admitted: under the
+/// reservoir model an unknown keyspace would read as "nothing to search" and the
+/// job would be finalized as exhausted without running.
+#[derive(Debug)]
+struct SizingUnavailable {
+    /// True when no agent was free to take the probe (wait; not a failure).
+    waiting: bool,
+    reason: String,
+}
+impl std::fmt::Display for SizingUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not size the job: {}", self.reason)
+    }
+}
+impl std::error::Error for SizingUnavailable {}
+
+/// What to do with a job whose keyspace could not be determined (pure).
+#[derive(Debug, PartialEq, Eq)]
+enum SizingOutcome {
+    /// Put it back in the queue and try again on a later pass.
+    Requeue,
+    /// Give up and mark the job as an error.
+    Fail,
+}
+fn sizing_outcome(waiting: bool, failures_so_far: u32) -> SizingOutcome {
+    if waiting || failures_so_far < MAX_SIZING_FAILURES {
+        SizingOutcome::Requeue
+    } else {
+        SizingOutcome::Fail
+    }
+}
+
 const ETA_EMA_ALPHA: f64 = 0.4;
 /// Minimum elapsed time between rate samples; shorter gaps are too noisy to
 /// divide by, so we keep accumulating against the previous sample.
@@ -72,6 +108,7 @@ pub struct Scheduler {
     progress: Mutex<HashMap<Uuid, (f64, i64)>>, // task_id -> (progress, speed) for live ETA
     eta: Mutex<HashMap<Uuid, EtaState>>,      // job_id -> progress-rate ETA state
     retries: Mutex<HashMap<Uuid, u32>>,       // task_id -> attempts
+    sizing_failures: Mutex<HashMap<Uuid, u32>>, // job_id -> failed keyspace probes
     max_retries: u32,
     chunk_size: i64,
     max_chunks: i64,
@@ -155,6 +192,7 @@ pub fn spawn(state: AppState) {
         progress: Mutex::new(HashMap::new()),
         eta: Mutex::new(HashMap::new()),
         retries: Mutex::new(HashMap::new()),
+        sizing_failures: Mutex::new(HashMap::new()),
         max_retries: 2,
         chunk_size,
         max_chunks,
@@ -256,6 +294,19 @@ impl Scheduler {
     }
 
     async fn claim_and_start(self: &Arc<Self>) -> anyhow::Result<bool> {
+        // A fleet job is sized by asking a free agent. With none free, leave the
+        // queue alone until one is (the next free-slot event wakes this loop).
+        if self.remote_fleet
+            && !self
+                .state
+                .agents
+                .free_slots_by_agent()
+                .await
+                .values()
+                .any(|slots| *slots > 0)
+        {
+            return Ok(false);
+        }
         let mut tx = self.state.db.begin().await?;
         let row: Option<(Uuid, Uuid, i16, serde_json::Value)> = sqlx::query_as(
             "SELECT id, hashlist_id, attack_mode, config FROM jobs \
@@ -275,6 +326,29 @@ impl Scheduler {
         tx.commit().await?;
 
         if let Err(e) = self.launch(job_id, hashlist_id, attack_mode, config).await {
+            if let Some(su) = e.downcast_ref::<SizingUnavailable>() {
+                let failures = {
+                    let mut m = self.sizing_failures.lock().await;
+                    let n = m.entry(job_id).or_insert(0);
+                    if !su.waiting {
+                        *n += 1;
+                    }
+                    *n
+                };
+                if sizing_outcome(su.waiting, failures) == SizingOutcome::Requeue {
+                    tracing::warn!(%job_id, reason = %su.reason, failures, "job not sized yet; back to the queue");
+                    let _ = sqlx::query(
+                        "UPDATE jobs SET state = 'queued' WHERE id = $1 AND state = 'assigned'",
+                    )
+                    .bind(job_id)
+                    .execute(&self.state.db)
+                    .await;
+                    self.cleanup(job_id).await;
+                    // Stop promoting for this pass; retry on the next one.
+                    return Ok(false);
+                }
+            }
+            self.sizing_failures.lock().await.remove(&job_id);
             tracing::error!(%job_id, error = %e, "failed to launch job");
             let _ = sqlx::query(
                 "UPDATE jobs SET state = 'error', error = $2, finished_at = now() WHERE id = $1",
@@ -336,6 +410,7 @@ impl Scheduler {
             tracing::info!(%job_id, chunks = chunks.len(), "job admitted (chunked)");
         }
 
+        self.sizing_failures.lock().await.remove(&job_id);
         self.inputs.lock().await.insert(job_id, inputs);
         sqlx::query("UPDATE jobs SET state = 'running', started_at = now() WHERE id = $1")
             .bind(job_id)
@@ -451,7 +526,13 @@ impl Scheduler {
                     self.inputs.lock().await.insert(job_id, Arc::new(inputs));
                 }
                 Err(e) => {
-                    tracing::error!(%job_id, error = %e, "preempt-resume: failed to rebuild inputs");
+                    // Not sizable right now (no agent free, or no answer): the
+                    // job stays as it is and the next pass tries again.
+                    if e.downcast_ref::<SizingUnavailable>().is_some() {
+                        tracing::debug!(%job_id, error = %e, "preempt-resume: waiting to size the job");
+                    } else {
+                        tracing::error!(%job_id, error = %e, "preempt-resume: failed to rebuild inputs");
+                    }
                     continue;
                 }
             }
@@ -1273,12 +1354,28 @@ impl Scheduler {
             pinned_agent_id: None, // keyspace probe: any agent may answer
             allowed_agents: None,  // probe is metadata-only; pool-blind by design
         };
-        let total_keyspace = self
-            .runner
-            .keyspace(&probe)
-            .await
-            .map(|k| k as i64)
-            .unwrap_or(0);
+        let total_keyspace = match self.runner.keyspace(&probe).await {
+            // The fleet must know the keyspace before it can admit the job. An
+            // agent answering 0 means its own probe failed (it reports 0 on any
+            // error), which is as unknown as no answer at all.
+            Ok(0) if self.remote_fleet => {
+                return Err(anyhow::Error::new(SizingUnavailable {
+                    waiting: false,
+                    reason: "an agent reported an empty keyspace (its probe failed, or there is nothing to try)".into(),
+                }))
+            }
+            Ok(k) => k as i64,
+            Err(e) if self.remote_fleet => {
+                let reason = e.to_string();
+                return Err(anyhow::Error::new(SizingUnavailable {
+                    waiting: reason.contains(crate::agent::KEYSPACE_NO_AGENT_FREE),
+                    reason,
+                }));
+            }
+            // Local single-box runner: an unknown keyspace still runs as one
+            // whole-job chunk (plan_chunks handles 0).
+            Err(_) => 0,
+        };
 
         Ok(JobInputs {
             hash_type,
@@ -1782,7 +1879,24 @@ async fn file_path(db: &flamejob_db::Db, id: Uuid) -> anyhow::Result<Option<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_chunks, project_eta};
+    use super::{plan_chunks, project_eta, sizing_outcome, SizingOutcome, MAX_SIZING_FAILURES};
+
+    #[test]
+    fn unsized_job_waits_for_an_agent_and_fails_only_after_repeated_silence() {
+        // No agent free: always wait, however often it has happened.
+        assert_eq!(sizing_outcome(true, 0), SizingOutcome::Requeue);
+        assert_eq!(sizing_outcome(true, 99), SizingOutcome::Requeue);
+        // Probe unanswered: retry, then give up at the limit.
+        assert_eq!(sizing_outcome(false, 1), SizingOutcome::Requeue);
+        assert_eq!(
+            sizing_outcome(false, MAX_SIZING_FAILURES - 1),
+            SizingOutcome::Requeue
+        );
+        assert_eq!(
+            sizing_outcome(false, MAX_SIZING_FAILURES),
+            SizingOutcome::Fail
+        );
+    }
 
     #[test]
     fn eta_projects_from_observed_rate() {

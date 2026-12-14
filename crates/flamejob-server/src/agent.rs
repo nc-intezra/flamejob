@@ -422,17 +422,26 @@ impl RemoteRunner {
     }
 }
 
+/// `Runner::keyspace` error: no connected agent had a free slot to size the job.
+pub const KEYSPACE_NO_AGENT_FREE: &str = "no agent is free to size the job";
+/// `Runner::keyspace` error: an agent took the probe but did not answer in time.
+pub const KEYSPACE_NO_ANSWER: &str = "the agent did not return a keyspace in time";
+
 #[async_trait]
 impl Runner for RemoteRunner {
     async fn keyspace(&self, task: &RunnerTask) -> CoreResult<u64> {
         let at = self.to_agent_task(task).await;
+        // An unknown keyspace must never be reported as 0: under the reservoir
+        // model a keyspace of 0 means "nothing to search", and the job would be
+        // finalized as exhausted without running. Say why it is unknown instead,
+        // so the scheduler can wait (no agent free) or retry and then fail
+        // honestly (no answer).
         match self.hub.keyspace_probe(at).await {
             Some(rx) => match tokio::time::timeout(self.keyspace_timeout, rx).await {
                 Ok(Ok(v)) => Ok(v),
-                // Timed out or the agent dropped: treat as unknown keyspace.
-                _ => Ok(0),
+                _ => Err(flamejob_core::Error::Runner(KEYSPACE_NO_ANSWER.into())),
             },
-            None => Ok(0),
+            None => Err(flamejob_core::Error::Runner(KEYSPACE_NO_AGENT_FREE.into())),
         }
     }
 
