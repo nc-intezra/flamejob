@@ -130,8 +130,14 @@ pub enum AgentMsg {
     },
     /// Advertise free capacity (number of tasks the agent can accept).
     Ready { slots: u32 },
-    /// Reply to ComputeKeyspace.
-    Keyspace { req_id: Uuid, value: u64 },
+    /// Reply to ComputeKeyspace. `error` says why the probe failed (value 0);
+    /// additive + optional, so older agents that omit it still parse.
+    Keyspace {
+        req_id: Uuid,
+        value: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// Live progress for a running task.
     Progress {
         task_id: Uuid,
@@ -152,8 +158,15 @@ pub enum AgentMsg {
     },
     /// Device telemetry from the worker node.
     Metrics { samples: Vec<AgentMetric> },
-    /// Terminal state for a task.
-    TaskDone { task_id: Uuid, state: String },
+    /// Terminal state for a task. `error` carries hashcat's exit code and last
+    /// output lines (or the agent's own reason) when the task failed; additive +
+    /// optional, so older agents that omit it still parse.
+    TaskDone {
+        task_id: Uuid,
+        state: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// A keyspace probe or task run failed.
     Error {
         task_id: Option<Uuid>,

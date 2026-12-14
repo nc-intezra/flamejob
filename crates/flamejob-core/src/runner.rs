@@ -85,6 +85,12 @@ pub struct StatusUpdate {
     /// the agent to attribute each GPU's hashrate to its own device metric.
     #[serde(default)]
     pub device_speeds: Vec<DeviceSpeed>,
+    /// Why the run failed, when `state` is `Failed` and the cause is known:
+    /// hashcat's exit code and the last lines it printed, or the agent's own
+    /// reason (file fetch, overheat, start failure). Shown to the user in the
+    /// job's error diagnosis.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 pub type StatusSink = mpsc::Sender<StatusUpdate>;

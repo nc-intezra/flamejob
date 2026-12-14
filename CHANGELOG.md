@@ -4,6 +4,47 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Shows why a job failed, and what to try. Migration 0017.
+
+### Added
+- **Error diagnosis on the dashboard.** A job in the `error` state shows its state
+  as a link (in the Active and Completed tabs and in the job panel). It opens a
+  popup with what happened (the recorded error), the likely cause with
+  suggested fixes, and each failed chunk with the agent that ran it, its number of
+  tries and its last error. "Copy details" copies it all for a ticket; "Run this
+  job again" opens the re-run flow for jobs still in the queue.
+- **`GET /jobs/{id}/diagnosis`** (`ViewJobs`): the job's error, its failed chunks
+  and a list of likely causes (`code`, `title`, `cause`, `fixes`). Works for
+  archived jobs too, with the job-level error only.
+- **`flamejob_core::diagnose`**: a pure, tested classifier from error text to
+  causes and fixes (hash format, no GPU backend, out of memory, temperature,
+  kernel build, self-test, `--skip/--limit` with `--increment` or mask files, bad
+  arguments, hashcat not found, file download, disk, permissions, missing inputs,
+  job sizing, aborted, killed), with a fallback for unknown and pre-2.7.3 errors.
+
+### Fixed
+- **A failed chunk now records why it failed.** The runner discarded hashcat's
+  stderr and exit code, so every chunk failure became the bare job error "chunk
+  failed after retries". The runner now keeps the exit code and the last 25 lines
+  hashcat printed; agents send it with `TaskDone` (new optional `error` field) and
+  with keyspace replies (new optional `error` on `Keyspace`), and the server stores
+  it on the chunk (`tasks.last_error`, `last_error_agent`, `failures`). The job
+  error now reads "chunk failed after retries (N attempts); last error: …".
+  An agent disconnect, a chunk that could not start and a failed keyspace probe
+  also say so.
+- **A hashcat run that exits 0 (cracked) or 1 (exhausted) counts as done** even if
+  hashcat printed no final status line; previously such a chunk was treated as
+  failed and retried.
+- Hash material that hashcat quotes in parse errors (`… on line N (HASH): …`) is
+  redacted before an error is stored or shown.
+
+### Notes
+- Protocol changes are additive and optional: old agents still work with a new
+  server (their failures show without detail), and new agents with an old server.
+- "Clear finished" now copies a job's error into `job_history`.
+
 ## [2.7.2] - 2026-12-13
 
 Puts the v2.7 job features on the dashboard and fills the API gaps they needed
