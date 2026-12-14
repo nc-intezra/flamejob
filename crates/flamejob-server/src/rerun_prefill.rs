@@ -41,6 +41,10 @@ pub struct RerunOverrides {
     pub arg_mode: Option<ArgMode>,
     /// New raw custom command (full/semi-custom provenance). Replaces parent.
     pub custom_raw: Option<String>,
+    /// First wordlist. Replaces the parent's, or supplies one when the parent
+    /// had none (a mask-only job switching to a wordlist-based attack). An
+    /// already-ingested resource UUID (no re-upload).
+    pub wordlist_file_id: Option<Uuid>,
     /// Second wordlist for combinator / hybrid modes. Reuses an already-ingested
     /// resource UUID (no re-upload).
     pub wordlist_file_id2: Option<Uuid>,
@@ -65,7 +69,7 @@ pub fn merge_config(
     let attack_mode = ov.attack_mode.unwrap_or(parent_attack_mode);
     let cfg = JobConfig {
         // Reused resource UUIDs — never re-uploaded.
-        wordlist_file_id: parent.wordlist_file_id,
+        wordlist_file_id: ov.wordlist_file_id.or(parent.wordlist_file_id),
         wordlist_file_id2: ov.wordlist_file_id2.or(parent.wordlist_file_id2),
         rule_file_ids: parent.rule_file_ids.clone(),
         // Override-or-inherit scalars.
@@ -433,27 +437,6 @@ pub fn optimized_cap_warning(
 // ===========================================================================
 
 /// What second positional resource an attack mode requires beyond the first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecondResource {
-    /// No second positional (`-a 0` wordlist, `-a 3` mask).
-    None,
-    /// A second wordlist (`-a 1` combinator right dict; `-a 7` the dict).
-    Wordlist,
-    /// A mask alongside the wordlist (`-a 6` dict+mask; `-a 7` mask+dict).
-    Mask,
-}
-
-/// The second-positional requirement for an attack mode. Mirrors the arity baked
-/// into `flamejob_core::order_positionals`.
-pub fn second_resource_for(attack_mode: i16) -> SecondResource {
-    match attack_mode {
-        1 => SecondResource::Wordlist, // combinator: dict2
-        6 => SecondResource::Mask,     // hybrid dict+mask
-        7 => SecondResource::Wordlist, // hybrid mask+dict (dict is the 2nd slot)
-        _ => SecondResource::None,     // 0 wordlist, 3 mask
-    }
-}
-
 /// What the merged clone can satisfy, derived from the merged `JobConfig`.
 #[derive(Debug, Clone, Copy)]
 pub struct AvailableResources {
@@ -462,44 +445,58 @@ pub struct AvailableResources {
     pub has_mask: bool,
 }
 
-/// Check that a mode escalation has the resources its new arity requires. Returns
-/// `Err(msg)` naming exactly what is missing (the handler maps this to `400`).
-/// Pure — the handler re-runs `order_positionals` for the new mode after this.
-pub fn check_mode_escalation(
-    new_attack_mode: i16,
+/// Check that an attack mode has the inputs it needs. Returns `Err(msg)` naming
+/// exactly what is missing or not allowed (handlers map this to `400`). Pure.
+///
+/// Mirrors `flamejob_core::order_positionals`, the single source of truth for
+/// which inputs each mode consumes:
+/// `-a 0` wordlist · `-a 1` wordlist + second wordlist · `-a 3` mask ·
+/// `-a 6` wordlist + mask · `-a 7` mask + wordlist (the FIRST wordlist).
+/// Rule files apply only to `-a 0`.
+pub fn check_attack_inputs(
+    attack_mode: i16,
     avail: AvailableResources,
+    has_rules: bool,
 ) -> Result<(), String> {
-    // Every non-mask attack needs a first wordlist.
-    let needs_first_wordlist = matches!(new_attack_mode, 0 | 1 | 6 | 7);
-    if needs_first_wordlist && !avail.has_wordlist1 {
+    let (needs_w1, needs_w2, needs_mask) = match attack_mode {
+        0 => (true, false, false),
+        1 => (true, true, false),
+        3 => (false, false, true),
+        6 | 7 => (true, false, true),
+        other => {
+            return Err(format!(
+                "unsupported attack mode -a {other} (use 0, 1, 3, 6 or 7)"
+            ))
+        }
+    };
+    if needs_w1 && !avail.has_wordlist1 {
         return Err(format!(
-            "-a {new_attack_mode} requires a wordlist (wordlist_file_id); the parent had none — \
-             supply one or choose a mask attack"
+            "-a {attack_mode} needs a wordlist (wordlist_file_id)"
         ));
     }
-    match second_resource_for(new_attack_mode) {
-        SecondResource::None => Ok(()),
-        SecondResource::Wordlist => {
-            if avail.has_wordlist2 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "-a {new_attack_mode} needs a second wordlist — supply wordlist_file_id2 in \
-                     the re-run body"
-                ))
-            }
-        }
-        SecondResource::Mask => {
-            if avail.has_mask {
-                Ok(())
-            } else {
-                Err(format!(
-                    "-a {new_attack_mode} is a hybrid attack and needs a mask — supply mask in the \
-                     re-run body"
-                ))
-            }
-        }
+    if needs_w2 && !avail.has_wordlist2 {
+        return Err(format!(
+            "-a {attack_mode} needs a second wordlist (wordlist_file_id2)"
+        ));
     }
+    if needs_mask && !avail.has_mask {
+        return Err(format!("-a {attack_mode} needs a mask"));
+    }
+    if has_rules && attack_mode != 0 {
+        return Err(format!(
+            "rule files can only be used with a wordlist attack (-a 0), not -a {attack_mode}"
+        ));
+    }
+    Ok(())
+}
+
+/// Remove cloud-backed agents from a job's candidate agents (pure). Used when
+/// the job's hashlist is sensitive, so its chunks never go to rented hardware.
+pub fn exclude_agents(candidates: Vec<Uuid>, excluded: &[Uuid]) -> Vec<Uuid> {
+    candidates
+        .into_iter()
+        .filter(|a| !excluded.contains(a))
+        .collect()
 }
 
 // ===========================================================================
@@ -842,54 +839,54 @@ mod rerun_tests {
     // 4. Mode-escalation arity
     // =====================================================================
 
-    #[test]
-    fn escalation_requires_second_wordlist_for_combinator() {
-        let no2 = AvailableResources {
-            has_wordlist1: true,
-            has_wordlist2: false,
-            has_mask: true,
-        };
-        let has2 = AvailableResources {
-            has_wordlist2: true,
-            ..no2
-        };
-        assert!(check_mode_escalation(1, no2).is_err()); // -a 1 needs dict2
-        assert!(check_mode_escalation(1, has2).is_ok());
-        assert!(check_mode_escalation(7, no2).is_err()); // -a 7 needs dict2 slot
-        assert!(check_mode_escalation(7, has2).is_ok());
+    fn avail(w1: bool, w2: bool, mask: bool) -> AvailableResources {
+        AvailableResources {
+            has_wordlist1: w1,
+            has_wordlist2: w2,
+            has_mask: mask,
+        }
     }
 
     #[test]
-    fn escalation_hybrid_6_requires_mask_and_wordlist() {
-        let no_mask = AvailableResources {
-            has_wordlist1: true,
-            has_wordlist2: false,
-            has_mask: false,
-        };
-        assert!(check_mode_escalation(6, no_mask).is_err()); // -a 6 needs a mask
-        let with_mask = AvailableResources {
-            has_mask: true,
-            ..no_mask
-        };
-        assert!(check_mode_escalation(6, with_mask).is_ok());
-        // -a 0 (wordlist) with no wordlist fails; -a 3 (mask) never needs a dict.
-        let bare = AvailableResources {
-            has_wordlist1: false,
-            has_wordlist2: false,
-            has_mask: false,
-        };
-        assert!(check_mode_escalation(0, bare).is_err());
-        assert!(check_mode_escalation(3, bare).is_ok());
+    fn attack_inputs_match_order_positionals() {
+        // -a 0: one wordlist.
+        assert!(check_attack_inputs(0, avail(true, false, false), false).is_ok());
+        assert!(check_attack_inputs(0, avail(false, false, true), false).is_err());
+        // -a 1: two wordlists.
+        assert!(check_attack_inputs(1, avail(true, true, false), false).is_ok());
+        assert!(check_attack_inputs(1, avail(true, false, true), false).is_err());
+        assert!(check_attack_inputs(1, avail(false, true, false), false).is_err());
+        // -a 3: a mask, and no wordlist needed.
+        assert!(check_attack_inputs(3, avail(false, false, true), false).is_ok());
+        assert!(check_attack_inputs(3, avail(true, true, false), false).is_err());
+        // -a 6 and -a 7 both take the FIRST wordlist plus a mask; a second
+        // wordlist neither helps nor is required.
+        for m in [6, 7] {
+            assert!(check_attack_inputs(m, avail(true, false, true), false).is_ok());
+            assert!(check_attack_inputs(m, avail(true, true, false), false).is_err());
+            assert!(check_attack_inputs(m, avail(false, true, true), false).is_err());
+        }
+        // Each accepted combination really fills both positionals where needed.
+        let (p, s) =
+            flamejob_core::order_positionals(7, Some("w1".into()), None, Some("?d?d".into()));
+        assert_eq!((p.as_deref(), s.as_deref()), (Some("?d?d"), Some("w1")));
     }
 
     #[test]
-    fn second_resource_mapping_matches_order_positionals_arity() {
-        // Mirror of flamejob_core::order_positionals' two-positional model.
-        assert_eq!(second_resource_for(0), SecondResource::None);
-        assert_eq!(second_resource_for(3), SecondResource::None);
-        assert_eq!(second_resource_for(1), SecondResource::Wordlist);
-        assert_eq!(second_resource_for(6), SecondResource::Mask);
-        assert_eq!(second_resource_for(7), SecondResource::Wordlist);
+    fn attack_inputs_reject_rules_outside_wordlist_mode_and_unknown_modes() {
+        assert!(check_attack_inputs(0, avail(true, false, false), true).is_ok());
+        assert!(check_attack_inputs(1, avail(true, true, false), true).is_err());
+        assert!(check_attack_inputs(6, avail(true, false, true), true).is_err());
+        assert!(check_attack_inputs(2, avail(true, true, true), false).is_err());
+        assert!(check_attack_inputs(9, avail(true, true, true), false).is_err());
+    }
+
+    #[test]
+    fn exclude_agents_removes_only_the_excluded() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(exclude_agents(vec![a, b, c], &[b]), vec![a, c]);
+        assert_eq!(exclude_agents(vec![a], &[]), vec![a]);
+        assert!(exclude_agents(vec![b], &[b]).is_empty());
     }
 
     // =====================================================================

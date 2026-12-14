@@ -299,7 +299,11 @@ async fn main() -> Result<()> {
             }
             HashlistCmd::Create { name, hash_type } => {
                 let hl = client
-                    .create_hashlist(&HashlistCreate { name, hash_type })
+                    .create_hashlist(&HashlistCreate {
+                        name,
+                        hash_type,
+                        sensitive: false,
+                    })
                     .await?;
                 if cli.json {
                     print_json(&hl)?;

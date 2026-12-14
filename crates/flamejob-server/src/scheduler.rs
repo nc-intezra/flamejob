@@ -1303,8 +1303,16 @@ impl Scheduler {
                 .fetch_one(&self.state.db)
                 .await
                 .unwrap_or_default();
+        let cloud_agents = self.cloud_agents_barred_for(job_id).await;
         if pools.is_empty() {
-            return None;
+            // Unrestricted — unless the hashlist is sensitive and cloud agents
+            // exist, in which case every enrolled agent EXCEPT those is allowed.
+            let barred = cloud_agents?;
+            let all: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agents")
+                .fetch_all(&self.state.db)
+                .await
+                .unwrap_or_default();
+            return Some(crate::rerun_prefill::exclude_agents(all, &barred));
         }
         let agents: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT agent_id FROM agent_pool_members WHERE pool_id = ANY($1)",
@@ -1313,7 +1321,66 @@ impl Scheduler {
         .fetch_all(&self.state.db)
         .await
         .unwrap_or_default();
-        Some(agents)
+        Some(match cloud_agents {
+            Some(barred) => crate::rerun_prefill::exclude_agents(agents, &barred),
+            None => agents,
+        })
+    }
+
+    /// Cloud-backed agents this job must not run on, or `None` when no bar
+    /// applies (the hashlist is not sensitive, or there are no cloud agents).
+    ///
+    /// A sensitive hashlist stays off rented hardware. Re-derived at every
+    /// dispatch, so marking a hashlist sensitive mid-job stops further chunks
+    /// going to cloud agents (chunks already running there finish). An agent is
+    /// cloud-backed if it is a member of a pool named by `[[cloud.pools]]`, or is
+    /// correlated to a launched instance in `cloud_instances`.
+    ///
+    /// Fails closed: if the hashlist is sensitive and the cloud-agent lookup
+    /// errors, every agent is barred, so the chunk waits instead of leaking.
+    async fn cloud_agents_barred_for(&self, job_id: Uuid) -> Option<Vec<Uuid>> {
+        let sensitive: bool = sqlx::query_scalar(
+            "SELECT h.sensitive FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id WHERE j.id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        if !sensitive {
+            return None;
+        }
+        let pool_names: Vec<String> = self
+            .state
+            .cfg
+            .cloud
+            .pools
+            .iter()
+            .map(|p| p.agent_pool.clone())
+            .collect();
+        let barred: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT m.agent_id FROM agent_pool_members m \
+               JOIN agent_pools p ON p.id = m.pool_id WHERE p.name = ANY($1) \
+             UNION \
+             SELECT agent_id FROM cloud_instances WHERE agent_id IS NOT NULL",
+        )
+        .bind(&pool_names)
+        .fetch_all(&self.state.db)
+        .await;
+        match barred {
+            Ok(v) if v.is_empty() => None,
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(%job_id, error = %e, "sensitive hashlist: cloud-agent lookup failed; holding chunk");
+                Some(
+                    sqlx::query_scalar("SELECT id FROM agents")
+                        .fetch_all(&self.state.db)
+                        .await
+                        .unwrap_or_default(),
+                )
+            }
+        }
     }
 
     async fn next_pending_chunk(&self, job_id: Uuid) -> Option<(Uuid, i64, i64)> {

@@ -64,6 +64,7 @@ impl Modify for SecurityAddon {
         crate::preempt::scale_job,
         crate::routes::list_hashlists,
         crate::routes::create_hashlist,
+        crate::routes::set_hashlist_sensitive,
         crate::routes::list_cracked,
         crate::routes::import_hashes,
         crate::routes::list_files,

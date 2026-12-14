@@ -282,6 +282,10 @@ pub struct TaskView {
 pub struct HashlistCreate {
     pub name: String,
     pub hash_type: i32,
+    /// Mark the hashlist sensitive at creation (see `HashlistView::sensitive`).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -291,6 +295,18 @@ pub struct HashlistView {
     pub hash_type: i32,
     pub total: i32,
     pub cracked: i32,
+    /// A sensitive hashlist stays off rented hardware: its jobs cannot be burst
+    /// to a cloud pool, the autoscaler does not count their demand, and their
+    /// chunks are not dispatched to agents in a cloud-backed pool. Set with
+    /// `PUT /hashlists/{id}/sensitive`.
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+/// Body of `PUT /hashlists/{id}/sensitive`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HashlistSensitiveUpdate {
+    pub sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -641,6 +657,11 @@ pub struct RerunRequest {
     /// New raw custom command (full/semi-custom).
     #[serde(default)]
     pub custom_raw: Option<String>,
+    /// First wordlist UUID (an already-ingested file). Replaces the parent's, or
+    /// supplies one when the parent was a mask-only job, so a re-run can switch
+    /// from a mask to a wordlist, combinator or hybrid attack.
+    #[serde(default)]
+    pub wordlist_file_id: Option<Uuid>,
     /// Second wordlist UUID for combinator / hybrid (reused ingested file).
     #[serde(default)]
     pub wordlist_file_id2: Option<Uuid>,
@@ -708,6 +729,11 @@ pub struct LineageEntry {
 pub struct LineageView {
     pub job_id: Uuid,
     pub ancestry: Vec<LineageEntry>,
+    /// Jobs re-run or extended directly from this one (its children), oldest
+    /// first. Only direct children: follow a child's own lineage for the next
+    /// generation.
+    #[serde(default)]
+    pub children: Vec<LineageEntry>,
 }
 
 /// Per-group fair-share weight + quotas (PR3). Omit a group to use defaults
@@ -866,6 +892,7 @@ impl Event {
         TaskView,
         HashlistCreate,
         HashlistView,
+        HashlistSensitiveUpdate,
         CrackedHash,
         FileView,
         UserCreate,

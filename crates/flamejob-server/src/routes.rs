@@ -4,12 +4,11 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::Html;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use flamejob_api::*;
 use flamejob_core::{Capability, JobState, TaskState};
-use flamejob_db::models::HashlistRow;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -142,6 +141,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/:id/scale", post(crate::preempt::scale_job))
         .route("/hashlists", get(list_hashlists).post(create_hashlist))
         .route("/hashlists/:id/cracked", get(list_cracked))
+        .route("/hashlists/:id/sensitive", put(set_hashlist_sensitive))
         .route("/hashlists/:id/hashes", post(import_hashes))
         .route(
             "/files",
@@ -551,6 +551,22 @@ async fn submit_job_core(
             (attack_mode, json)
         }
         _ => {
+            // The structured form names its inputs directly, so check the attack
+            // has what it needs here rather than failing later in the scheduler.
+            rerun_prefill::check_attack_inputs(
+                attack_mode,
+                AvailableResources {
+                    has_wordlist1: config.wordlist_file_id.is_some(),
+                    has_wordlist2: config.wordlist_file_id2.is_some(),
+                    has_mask: config
+                        .mask
+                        .as_deref()
+                        .map(|m| !m.trim().is_empty())
+                        .unwrap_or(false),
+                },
+                !config.rule_file_ids.is_empty(),
+            )
+            .map_err(AppError::BadRequest)?;
             let report =
                 crate::hcargs::validate(&config.extra_args, &crate::hcargs::Ctx { attack_mode });
             if !report.ok {
@@ -694,10 +710,55 @@ async fn rerun_job(
         mask: body.mask.clone(),
         arg_mode: body.arg_mode,
         custom_raw: body.custom_raw.clone(),
+        wordlist_file_id: body.wordlist_file_id,
         wordlist_file_id2: body.wordlist_file_id2,
         extra_args: body.extra_args.clone(),
     };
+    // A wordlist named in the body must be an ingested wordlist file.
+    for wid in [body.wordlist_file_id, body.wordlist_file_id2]
+        .into_iter()
+        .flatten()
+    {
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind::text FROM files WHERE id = $1")
+            .bind(wid)
+            .fetch_optional(&state.db)
+            .await?;
+        match kind.as_deref() {
+            Some("wordlist") => {}
+            Some(k) => {
+                return Err(AppError::BadRequest(format!(
+                    "file {wid} is a {k}, not a wordlist"
+                )))
+            }
+            None => return Err(AppError::BadRequest(format!("wordlist {wid} not found"))),
+        }
+    }
     let (mut cfg, attack_mode) = rerun_prefill::merge_config(&parent_cfg, parent_attack_mode, &ov);
+    // Changing the attack drops the parent's inputs the new attack does not
+    // use, so the clone's stored config says what it actually runs (rules only
+    // apply to -a 0; a mask means nothing to a pure wordlist attack; and so on).
+    // Full-custom carries its inputs in the typed command, so it is left alone.
+    if attack_mode != parent_attack_mode && cfg.arg_mode != ArgMode::FullCustom {
+        let (uses_w1, uses_w2, uses_mask) = match attack_mode {
+            0 => (true, false, false),
+            1 => (true, true, false),
+            3 => (false, false, true),
+            6 | 7 => (true, false, true),
+            _ => (true, true, true),
+        };
+        if !uses_w1 {
+            cfg.wordlist_file_id = None;
+        }
+        if !uses_w2 {
+            cfg.wordlist_file_id2 = None;
+        }
+        if !uses_mask {
+            cfg.mask = None;
+        }
+        if attack_mode != 0 {
+            cfg.rule_file_ids.clear();
+        }
+    }
 
     let mut warnings: Vec<String> = Vec::new();
     let mut provenance: Option<String> = None;
@@ -754,7 +815,10 @@ async fn rerun_job(
             has_wordlist2: cfg.wordlist_file_id2.is_some(),
             has_mask: cfg.mask.as_deref().map(|m| !m.is_empty()).unwrap_or(false),
         };
-        rerun_prefill::check_mode_escalation(attack_mode, avail).map_err(AppError::BadRequest)?;
+        if cfg.arg_mode != ArgMode::FullCustom {
+            rerun_prefill::check_attack_inputs(attack_mode, avail, !cfg.rule_file_ids.is_empty())
+                .map_err(AppError::BadRequest)?;
+        }
         // Re-order positionals for the new mode (single source of truth), so the
         // ordering stays single-sourced with the runner/control plane.
         let _ = flamejob_core::order_positionals(
@@ -940,9 +1004,51 @@ async fn job_lineage(
         })
         .collect();
 
+    // Direct children: jobs re-run or extended from this one, oldest first.
+    #[allow(clippy::type_complexity)]
+    let child_rows: Vec<(
+        Uuid,
+        String,
+        i16,
+        serde_json::Value,
+        Option<Uuid>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, name, attack_mode, config, parent_job_id, lineage_kind \
+               FROM jobs WHERE parent_job_id = $1 ORDER BY created_at, id",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    let children = child_rows
+        .into_iter()
+        .map(|(cid, name, am, cfg_json, parent, kind)| {
+            let cfg: Option<JobConfig> = serde_json::from_value(cfg_json).ok();
+            let searched_keyspace = cfg
+                .as_ref()
+                .and_then(|c| c.mask.as_deref())
+                .and_then(|m| rerun_prefill::mask_keyspace(m, &NO_CUSTOM_CARDS))
+                .map(|k| k.to_string());
+            let config_summary = match &cfg {
+                Some(c) => summarize_config(c, am),
+                None => format!("-a {am}"),
+            };
+            LineageEntry {
+                id: cid,
+                name,
+                attack_mode: am,
+                config_summary,
+                searched_keyspace,
+                parent_job_id: parent,
+                lineage_kind: kind,
+            }
+        })
+        .collect();
+
     Ok(Json(LineageView {
         job_id: id,
         ancestry,
+        children,
     }))
 }
 
@@ -1543,20 +1649,23 @@ async fn list_hashlists(
     auth: AuthUser,
 ) -> Result<Json<Vec<HashlistView>>, AppError> {
     auth.require(Capability::ViewJobs)?;
-    let rows: Vec<HashlistRow> = sqlx::query_as(
-        "SELECT id, name, hash_type, total, cracked, created_at FROM hashlists ORDER BY created_at DESC",
+    let rows: Vec<(Uuid, String, i32, i32, i32, bool)> = sqlx::query_as(
+        "SELECT id, name, hash_type, total, cracked, sensitive FROM hashlists ORDER BY created_at DESC",
     )
     .fetch_all(&state.db)
     .await?;
     Ok(Json(
-        rows.iter()
-            .map(|r| HashlistView {
-                id: r.id,
-                name: r.name.clone(),
-                hash_type: r.hash_type,
-                total: r.total,
-                cracked: r.cracked,
-            })
+        rows.into_iter()
+            .map(
+                |(id, name, hash_type, total, cracked, sensitive)| HashlistView {
+                    id,
+                    name,
+                    hash_type,
+                    total,
+                    cracked,
+                    sensitive,
+                },
+            )
             .collect(),
     ))
 }
@@ -1572,13 +1681,16 @@ async fn create_hashlist(
 ) -> Result<(StatusCode, Json<HashlistView>), AppError> {
     auth.require(Capability::Ingest)?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO hashlists (id, name, hash_type, created_by) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(&body.name)
-        .bind(body.hash_type)
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO hashlists (id, name, hash_type, created_by, sensitive) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(&body.name)
+    .bind(body.hash_type)
+    .bind(auth.id)
+    .bind(body.sensitive)
+    .execute(&state.db)
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(HashlistView {
@@ -1587,8 +1699,63 @@ async fn create_hashlist(
             hash_type: body.hash_type,
             total: 0,
             cracked: 0,
+            sensitive: body.sensitive,
         }),
     ))
+}
+
+/// Mark a hashlist sensitive, or clear the mark. Allowed for anyone who can
+/// ingest (superadmin, admin, operator; not viewer), at any time, including
+/// while a job on the hashlist is running. Takes effect for scheduling decisions
+/// made after the change: chunks already running on a cloud agent finish, but no
+/// further chunk of the hashlist's jobs is sent to one. Audited with old → new.
+#[utoipa::path(
+    put, path = "/hashlists/{id}/sensitive", tag = "hashlists", security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "Hashlist id")),
+    request_body = HashlistSensitiveUpdate,
+    responses(
+        (status = 200, body = HashlistView),
+        (status = 403, description = "Missing Ingest"),
+        (status = 404, description = "Hashlist not found")
+    )
+)]
+async fn set_hashlist_sensitive(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<HashlistSensitiveUpdate>,
+) -> Result<Json<HashlistView>, AppError> {
+    auth.require(Capability::Ingest)?;
+    // Read the old value and write the new one in one statement, so the audit
+    // row records the real transition even under concurrent updates.
+    let row: Option<(String, i32, i32, i32, bool)> = sqlx::query_as(
+        "UPDATE hashlists h SET sensitive = $2 FROM hashlists old \
+          WHERE h.id = $1 AND old.id = h.id \
+          RETURNING h.name, h.hash_type, h.total, h.cracked, old.sensitive",
+    )
+    .bind(id)
+    .bind(body.sensitive)
+    .fetch_optional(&state.db)
+    .await?;
+    let (name, hash_type, total, cracked, was) =
+        row.ok_or_else(|| AppError::NotFound("hashlist not found".into()))?;
+    let _ = sqlx::query(
+        "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+         VALUES ($1, 'hashlist.sensitive', 'hashlist', $2, 'ok', $3)",
+    )
+    .bind(auth.id)
+    .bind(id.to_string())
+    .bind(serde_json::json!({ "old": was, "new": body.sensitive }))
+    .execute(&state.db)
+    .await;
+    Ok(Json(HashlistView {
+        id,
+        name,
+        hash_type,
+        total,
+        cracked,
+        sensitive: body.sensitive,
+    }))
 }
 
 // ---- admin ----
@@ -1886,16 +2053,18 @@ async fn import_hashes(
         .bind(id)
         .execute(&state.db)
         .await?;
-    let name: String = sqlx::query_scalar("SELECT name FROM hashlists WHERE id = $1")
-        .bind(id)
-        .fetch_one(&state.db)
-        .await?;
+    let (name, sensitive): (String, bool) =
+        sqlx::query_as("SELECT name, sensitive FROM hashlists WHERE id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await?;
     Ok(Json(HashlistView {
         id,
         name,
         hash_type,
         total: total as i32,
         cracked: cracked as i32,
+        sensitive,
     }))
 }
 
