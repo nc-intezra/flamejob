@@ -4,7 +4,12 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.7.2] - 2026-12-13
+
+Puts the v2.7 job features on the dashboard and fills the API gaps they needed
+(#75), closes a privilege escalation in user creation (#74), and fixes a
+scheduler regression that could mark a job exhausted without running it (#76).
+No migration.
 
 ### Added
 - **Dashboard screens for the v2.7 job features**, which until now were API-only.
@@ -44,6 +49,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dropped from the clone's stored config.
 
 ### Fixed
+- **A fleet job could be marked exhausted within seconds without searching
+  anything.** Under the reservoir model a job's keyspace is its whole work list,
+  and an *unknown* keyspace was reported as `0`: when no agent had a free slot to
+  size the job, when the probe went unanswered for 20 s, or when the agent's own
+  probe failed. The job was admitted with nothing to dispatch and finalized as
+  `exhausted`. With the default `max_concurrent_jobs = 8` this was reachable by
+  submitting a job while the fleet was fully busy. Now a queued job is not
+  claimed until an agent has a free slot; an unanswered or zero probe puts the
+  job back in the queue and, after three such failures, marks it `error` with the
+  reason, never `exhausted`. Jobs already mis-marked are not changed; they can
+  be found as `exhausted` jobs with no chunk rows. A regression from v2.7.0.
+  (#76)
 - **Re-running as mask-then-wordlist (`-a 7`) asked for the wrong inputs.** The
   check required a second wordlist and did not require a mask; `-a 7` takes the
   first wordlist and a mask. A re-run to `-a 3` with no mask is now refused too.
