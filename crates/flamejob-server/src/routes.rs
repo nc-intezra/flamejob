@@ -1596,7 +1596,7 @@ async fn create_hashlist(
 #[utoipa::path(
     post, path = "/admin/users", tag = "auth", security(("bearer" = [])),
     request_body = UserCreate,
-    responses((status = 201, description = "User created"), (status = 403, description = "Missing ManageUsers"))
+    responses((status = 201, description = "User created"), (status = 403, description = "Missing ManageUsers, or granting superadmin without being a superadmin"))
 )]
 async fn create_user(
     State(state): State<AppState>,
@@ -1604,6 +1604,31 @@ async fn create_user(
     Json(body): Json<UserCreate>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Capability::ManageUsers)?;
+    // Privilege ceiling: ManageUsers must not let a caller hand out more
+    // authority than they hold. Only a superadmin may grant superadmin. Checked
+    // before anything is written, and the refused attempt is audited.
+    if let Some(denied) = body
+        .roles
+        .iter()
+        .copied()
+        .find(|r| !flamejob_core::can_grant_role(&auth.roles, *r))
+    {
+        let _ = sqlx::query(
+            "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+             VALUES ($1, 'user.create', 'user', $2, 'denied', $3)",
+        )
+        .bind(auth.id)
+        .bind(&body.username)
+        .bind(serde_json::json!({
+            "reason": "role grant above caller's authority",
+            "role": format!("{denied:?}").to_lowercase(),
+        }))
+        .execute(&state.db)
+        .await;
+        return Err(AppError::Forbidden(
+            "only a superadmin can grant the superadmin role".into(),
+        ));
+    }
     let id = Uuid::new_v4();
     let hash = auth::hash_password(&body.password)?;
     sqlx::query(
