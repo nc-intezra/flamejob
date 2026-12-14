@@ -6,6 +6,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Dashboard screens for the v2.7 job features**, which until now were API-only.
+  On a selected job: **run again** (same again, longer passwords, or a different
+  attack or inputs, with a preview before anything is created), **history** (the
+  jobs it came from and the jobs re-run from it), and, for roles that manage
+  scheduling, **speed up** on a running job (use more of our own machines and/or
+  rent cloud machines with a machine cap and a spend cap). Operators do not see
+  speed up.
+- **All five attack types in the structured submit form**: two wordlists joined
+  (`-a 1`), wordlist then mask (`-a 6`) and mask then wordlist (`-a 7`) join
+  wordlist and mask. Previously these needed the full custom command.
+- **Hashlist sensitivity can be set and read.** `HashlistView.sensitive`,
+  an optional `sensitive` on `POST /hashlists`, and
+  `PUT /hashlists/{id}/sensitive`. Anyone who can ingest (superadmin, admin,
+  operator; not viewer) may set or clear it at any time, including while a job is
+  running; every change is audited (`hashlist.sensitive`, old → new). The submit
+  form has a checkbox and a selected job shows a toggle.
+- **Lineage lists a job's children.** `GET /jobs/{id}/lineage` now also returns
+  `children`: the jobs re-run or extended directly from it.
+- **A re-run can name a first wordlist** (`RerunRequest.wordlist_file_id`), so a
+  mask job can be re-run as a wordlist, combinator or hybrid attack.
+
+### Changed
+- **A sensitive hashlist now stays off cloud machines everywhere, not only on a
+  burst request.** Its jobs' chunks are not dispatched to agents in a
+  cloud-backed pool (or correlated to a launched cloud instance), and the
+  autoscaler no longer counts their demand when sizing a cloud pool. Re-checked at
+  every dispatch, so marking a hashlist sensitive mid-job stops further chunks
+  going to cloud agents; chunks already running there finish. No effect when no
+  cloud pool is configured.
+- **Structured and semi-custom submits are checked for the inputs the attack
+  needs**, and refused with `400` naming what is missing, instead of being
+  accepted and failing later in the scheduler. Rule files are accepted only with
+  `-a 0`.
+- When a re-run changes the attack, inputs the new attack does not use are
+  dropped from the clone's stored config.
+
+### Fixed
+- **Re-running as mask-then-wordlist (`-a 7`) asked for the wrong inputs.** The
+  check required a second wordlist and did not require a mask; `-a 7` takes the
+  first wordlist and a mask. A re-run to `-a 3` with no mask is now refused too.
+
 ### Security
 - **An admin can no longer create a superadmin.** `POST /admin/users` checked
   only `ManageUsers`, so an admin could create an account with the superadmin

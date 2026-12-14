@@ -325,11 +325,13 @@ async fn agent_pool_id(state: &AppState, name: &str) -> Option<Uuid> {
 
 /// Pending chunks (one GPU slot each) for running jobs this pool is eligible to
 /// run: pool-restricted jobs naming this pool, plus unrestricted jobs (which
-/// may run on any agent, cloud included).
+/// may run on any agent, cloud included). Jobs on a sensitive hashlist are not
+/// counted: they never run on cloud agents, so they must not grow the pool.
 async fn pending_chunks_for_pool(state: &AppState, pool_id: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM tasks t JOIN jobs j ON j.id = t.job_id \
-         WHERE t.state = 'pending' AND j.state = 'running' \
+         JOIN hashlists h ON h.id = j.hashlist_id \
+         WHERE t.state = 'pending' AND j.state = 'running' AND NOT h.sensitive \
            AND (j.eligible_pool_ids = '{}' OR $1 = ANY(j.eligible_pool_ids))",
     )
     .bind(pool_id)
