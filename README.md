@@ -9,12 +9,35 @@ project workspace.
 
 ## Status
 
-**2.6.0** — current release. The single-box core (scheduler, keyspace chunking,
+**2.7.2** — current release. The single-box core (scheduler, keyspace chunking,
 ingest/SSE, RBAC), the TUI/web dashboards + GPU/host telemetry, and distributed
 agents (enrollment, WebSocket task protocol, remote runner) are all in place,
-plus the multi-tenant, presentation, and cloud work layered on since then. See
-[CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
+plus the multi-tenant, presentation, and cloud work layered on since then, and
+the v2.7 job features (re-run/extend, fleet-wide fan-out, mid-flight scaling).
+See [CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
 
+- **Re-run and extend a job** — clone a finished job with overrides (same again,
+  longer passwords, or a different attack or inputs, with a preview first)
+  instead of mutating it; every clone records its parent, and
+  `GET /jobs/{id}/lineage` returns both the jobs it came from and its
+  `children`. Surfaced on a selected job as **run again** and **history**. See
+  [Job lifecycle](#job-lifecycle) below.
+- **Fleet-wide fan-out** — a job spreads across every eligible agent at start
+  (`config.fanout = spread`, the default; `single` pins to one agent), and a
+  speculative tail re-slice hands a nearly-finished job's straggling chunks to
+  idle agents.
+- **Mid-flight scaling and burst** — widen a running job across more local
+  agents and/or burst it onto cloud GPUs under a machine cap and a per-job spend
+  cap (`POST /jobs/{id}/scale`, **speed up** in the dashboard; scheduling
+  managers only — operators do not get it).
+- **Sensitive hashlists** — a hashlist flagged `sensitive` never runs on cloud
+  machines: its chunks are kept off cloud-backed pools at every dispatch and its
+  demand is not counted by the autoscaler. Set or clear it at submit or at any
+  time after (`PUT /hashlists/{id}/sensitive`), including mid-job; every change
+  is audited.
+- **All five attack types in the structured submit form** — straight, combinator
+  (`-a 1`), mask, and both hybrids (`-a 6`, `-a 7`), with submits checked up
+  front for the inputs the attack needs (`400` naming what is missing).
 - **Multi-tenant scheduling** — directory (AD/LDAP) auth with SID→role mapping,
   agent pools with per-group grants, weighted fair-share with per-group quotas,
   and preemption with priority-override and keyspace-handoff. See
@@ -147,6 +170,31 @@ first-served:
   keyspace is handed off (`--skip`/`--limit`) rather than lost — the same durable
   keyspace offset that makes cloud spot reclaim safe.
 
+## Job lifecycle
+
+A job is never edited in place once it has run; follow-on work is a new job
+linked to the old one.
+
+- **Re-run / extend** (`POST /jobs/{id}/rerun`) clones a job with overrides —
+  the same attack again, a longer password length, or a different attack or
+  inputs (`RerunRequest.wordlist_file_id` lets a mask job come back as a
+  wordlist, combinator or hybrid attack). Inputs the new attack doesn't use are
+  dropped from the clone. The dashboard previews the clone before creating it.
+- **Lineage** — `jobs.parent_job_id` links each clone to its source;
+  `GET /jobs/{id}/lineage` returns the ancestor chain and the direct `children`.
+- **Scale** (`POST /jobs/{id}/scale`, `ManageScheduling`) widens a running job
+  across more local agents and/or bursts it to cloud instances, bounded by a
+  machine cap and a per-job spend cap. Burst instances are tracked durably
+  (`cloud_instances`) and correlated to the agents they become.
+- **Sensitivity** — `HashlistView.sensitive`, settable on `POST /hashlists` or
+  via `PUT /hashlists/{id}/sensitive` by anyone with `Ingest`. A sensitive
+  hashlist's chunks are never dispatched to cloud-backed pools; flipping it
+  mid-job stops further cloud dispatch while chunks already running there
+  finish.
+- **Unknown keyspace is never "exhausted"** — a queued job is only claimed when
+  an agent has a free slot to size it; an unanswered or zero keyspace probe
+  requeues it, and three such failures mark it `error` with the reason.
+
 ## Cloud bursting
 
 flamejob can grow and shrink its fleet on public-cloud GPUs automatically. A
@@ -172,8 +220,11 @@ instances, demand, and last scale action.
   save/enable directory config.
 - **admin**: manage users, agents, site settings, scheduling (priority override /
   preemption) and the cloud autoscaler; bulk-ingest wordlists/rules; view the job
-  queue and view/test directory config. Cannot submit jobs or view plaintext.
-- **operator**: run/view jobs, ingest, and view decrypted plaintext and stats.
+  queue and view/test directory config; scale running jobs. Cannot submit jobs,
+  view plaintext, or create a superadmin account — only a superadmin can grant
+  the superadmin role (refused attempts are audited).
+- **operator**: run/view and re-run jobs, ingest, set hashlist sensitivity, and
+  view decrypted plaintext and stats. Cannot scale a running job.
 - **viewer**: view jobs in progress and metrics.
 
 Capabilities (`ManageUsers`, `SubmitJobs`, `Ingest`, `ViewPlaintext`,
