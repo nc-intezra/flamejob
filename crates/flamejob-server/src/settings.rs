@@ -15,6 +15,7 @@ use flamejob_core::Capability;
 
 use crate::auth::AuthUser;
 use crate::error::AppError;
+use crate::optlock::{self, RowMeta, Settings};
 use crate::state::AppState;
 
 type SettingsRow = (
@@ -33,7 +34,7 @@ async fn fetch_row(state: &AppState) -> Result<SettingsRow, AppError> {
     Ok(row)
 }
 
-fn view_from(state: &AppState, row: &SettingsRow) -> SiteSettingsView {
+fn view_from(state: &AppState, row: &SettingsRow, meta: RowMeta) -> SiteSettingsView {
     let cert_fingerprint = row
         .1
         .as_deref()
@@ -48,7 +49,18 @@ fn view_from(state: &AppState, row: &SettingsRow) -> SiteSettingsView {
         https_bind: state.cfg.web.https_bind.clone(),
         cert_fingerprint,
         updated_at: row.3,
+        updated_by: meta.updated_by,
+        version: meta.version,
     }
+}
+
+/// The current settings as a view. The version is read first, so a save landing
+/// between the two reads can only make the view's version older than its
+/// content — a later save from it is then refused, never wrongly accepted.
+async fn current_view(state: &AppState) -> Result<SiteSettingsView, AppError> {
+    let meta = optlock::load(&state.db, Settings::Site).await?;
+    let row = fetch_row(state).await?;
+    Ok(view_from(state, &row, meta))
 }
 
 #[utoipa::path(
@@ -63,8 +75,7 @@ pub async fn get_site_settings(
     auth: AuthUser,
 ) -> Result<Json<SiteSettingsView>, AppError> {
     auth.require(Capability::ManageSettings)?;
-    let row = fetch_row(&state).await?;
-    Ok(Json(view_from(&state, &row)))
+    Ok(Json(current_view(&state).await?))
 }
 
 #[utoipa::path(
@@ -73,7 +84,8 @@ pub async fn get_site_settings(
     responses(
         (status = 200, body = SiteSettingsView, description = "Updated sitewide settings"),
         (status = 400, description = "Invalid certificate/key, or enabling HTTPS without both"),
-        (status = 403, description = "Missing ManageSettings")
+        (status = 403, description = "Missing ManageSettings"),
+        (status = 409, description = "The settings were saved by someone else after `version` was loaded; nothing was changed")
     )
 )]
 pub async fn put_site_settings(
@@ -82,6 +94,10 @@ pub async fn put_site_settings(
     Json(body): Json<SiteSettingsUpdate>,
 ) -> Result<Json<SiteSettingsView>, AppError> {
     auth.require(Capability::ManageSettings)?;
+    // Version first: the write below is guarded by it, so everything read from
+    // the row after this point is known to be what the save was built on.
+    let meta = optlock::load(&state.db, Settings::Site).await?;
+    optlock::ensure_current(Settings::Site, body.version, &meta)?;
     let row = fetch_row(&state).await?;
 
     // A provided-but-blank PEM means "keep the existing value", not "clear it".
@@ -136,23 +152,29 @@ pub async fn put_site_settings(
         None => row.2.clone(),
     };
     let cert_to_store: Option<String> = new_cert.or(row.1.clone());
-    sqlx::query(
+    let saved = sqlx::query(
         "UPDATE site_settings SET https_enabled = $1, tls_cert_pem = $2, tls_key_enc = $3, \
-         updated_at = now(), updated_by = $4 WHERE id = 1",
+         updated_at = now(), updated_by = $4, version = version + 1 \
+         WHERE id = 1 AND version = $5",
     )
     .bind(body.https_enabled)
     .bind(&cert_to_store)
     .bind(&key_enc)
     .bind(auth.id)
+    .bind(meta.version)
     .execute(&state.db)
     .await?;
+    if saved.rows_affected() == 0 {
+        // Someone saved between our read and this write: the certificate and
+        // key kept above may no longer be the stored ones.
+        return Err(optlock::conflict(&state.db, Settings::Site, body.version).await);
+    }
 
     tracing::info!(user = %auth.username, https_enabled = body.https_enabled, "sitewide TLS settings updated");
     // Tell the :443 listener manager to re-read and (re)bind or drop.
     state.tls_reload.send_modify(|v| *v = v.wrapping_add(1));
 
-    let row = fetch_row(&state).await?;
-    Ok(Json(view_from(&state, &row)))
+    Ok(Json(current_view(&state).await?))
 }
 
 /// Decrypted TLS material for the listener manager: `Some((cert_pem, key_pem))`

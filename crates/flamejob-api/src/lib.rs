@@ -420,6 +420,11 @@ pub struct SiteSettingsView {
     /// SHA-256 fingerprint of the stored certificate, for display.
     pub cert_fingerprint: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Username of whoever saved last (null if never saved by a user).
+    pub updated_by: Option<String>,
+    /// Counts saves of these settings. Send it back as `version` on `PUT` so a
+    /// save made from a stale copy is refused (409) instead of overwriting.
+    pub version: i64,
 }
 
 /// Update to the sitewide settings. A `null`/omitted `tls_cert_pem` or
@@ -431,6 +436,11 @@ pub struct SiteSettingsUpdate {
     pub tls_cert_pem: Option<String>,
     #[serde(default)]
     pub tls_key_pem: Option<String>,
+    /// The `version` from the `GET` this edit started from. If the settings
+    /// were saved since, the update is refused with 409 and nothing changes.
+    /// Omit it to save without that check (the last save wins).
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 // ---- Directory (AD/LDAP) — Phase 5 ----
@@ -465,6 +475,12 @@ pub struct DirectoryConfigView {
     pub jwt_ttl_hours: i32,
     pub last_test_ok_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Username of whoever saved last (null if never saved by a user).
+    pub updated_by: Option<String>,
+    /// Counts changes to the config: each save (`PUT`), enable and disable. A
+    /// connection test does not change it. Send it back as `version` on `PUT`,
+    /// and as `?version=` on enable, so a stale copy is refused (409).
+    pub version: i64,
 }
 
 /// Update to the directory connection config. A blank/omitted `bind_password`
@@ -496,6 +512,11 @@ pub struct DirectoryConfigUpdate {
     #[schema(value_type = Option<String>)]
     pub default_role: Option<Role>,
     pub jwt_ttl_hours: i32,
+    /// The `version` from the `GET` this edit started from. If the config
+    /// changed since, the update is refused with 409 and nothing changes. Omit
+    /// it to save without that check (the last save wins).
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 /// Request body for a staged connection test (runs against the saved config).

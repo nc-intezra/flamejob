@@ -21,6 +21,7 @@ use super::client::{self, DirectoryError};
 use super::{load_config, load_role_map, resolve, shadow};
 use crate::auth::AuthUser;
 use crate::error::AppError;
+use crate::optlock::{self, RowMeta, Settings};
 use crate::state::AppState;
 
 fn role_to_str(r: Role) -> &'static str {
@@ -45,10 +46,7 @@ async fn audit(state: &AppState, actor: Option<Uuid>, action: &str, outcome: &st
     .await;
 }
 
-fn view_from(
-    cfg: &super::DirectoryConfig,
-    updated_at: Option<chrono::DateTime<Utc>>,
-) -> DirectoryConfigView {
+fn view_from(cfg: &super::DirectoryConfig, meta: RowMeta) -> DirectoryConfigView {
     DirectoryConfigView {
         enabled: cfg.enabled,
         transport: cfg.transport.as_str().to_string(),
@@ -71,15 +69,19 @@ fn view_from(
         default_role: cfg.default_role,
         jwt_ttl_hours: cfg.jwt_ttl_hours,
         last_test_ok_at: cfg.last_test_ok_at,
-        updated_at,
+        updated_at: meta.updated_at,
+        updated_by: meta.updated_by,
+        version: meta.version,
     }
 }
 
-async fn updated_at_of(state: &AppState) -> Option<chrono::DateTime<Utc>> {
-    sqlx::query_scalar("SELECT updated_at FROM directory_config WHERE id = 1")
-        .fetch_one(&state.db)
-        .await
-        .ok()
+/// The current config as a view. The version is read first, so a save landing
+/// between the two reads can only make the view's version older than its
+/// content — a later save from it is then refused, never wrongly accepted.
+async fn current_view(state: &AppState) -> Result<DirectoryConfigView, AppError> {
+    let meta = optlock::load(&state.db, Settings::Directory).await?;
+    let cfg = load_config(&state.db).await?;
+    Ok(view_from(&cfg, meta))
 }
 
 #[utoipa::path(
@@ -91,15 +93,17 @@ pub async fn get_directory_config(
     auth: AuthUser,
 ) -> Result<Json<DirectoryConfigView>, AppError> {
     auth.require(Capability::ViewDirectoryConfig)?;
-    let cfg = load_config(&state.db).await?;
-    let updated = updated_at_of(&state).await;
-    Ok(Json(view_from(&cfg, updated)))
+    Ok(Json(current_view(&state).await?))
 }
 
 #[utoipa::path(
     put, path = "/admin/directory/config", tag = "directory", security(("bearer" = [])),
     request_body = DirectoryConfigUpdate,
-    responses((status = 200, body = DirectoryConfigView), (status = 403, description = "Missing ManageDirectory"))
+    responses(
+        (status = 200, body = DirectoryConfigView),
+        (status = 403, description = "Missing ManageDirectory"),
+        (status = 409, description = "The config was changed by someone else after `version` was loaded; nothing was changed")
+    )
 )]
 pub async fn put_directory_config(
     State(state): State<AppState>,
@@ -107,6 +111,20 @@ pub async fn put_directory_config(
     Json(body): Json<DirectoryConfigUpdate>,
 ) -> Result<Json<DirectoryConfigView>, AppError> {
     auth.require(Capability::ManageDirectory)?;
+    // Version first: the write below is guarded by it, so the stored bind
+    // password read further down is known to be the one this save keeps.
+    let meta = optlock::load(&state.db, Settings::Directory).await?;
+    if let Err(e) = optlock::ensure_current(Settings::Directory, body.version, &meta) {
+        audit_conflict(
+            &state,
+            auth.id,
+            "directory.config.update",
+            body.version,
+            &meta,
+        )
+        .await;
+        return Err(e);
+    }
 
     let transport = match body.transport.as_str() {
         "ldaps" | "starttls" | "plaintext" => body.transport.as_str(),
@@ -148,12 +166,13 @@ pub async fn put_directory_config(
 
     let default_role_str = body.default_role.map(|r| role_to_str(r).to_string());
 
-    sqlx::query(
+    let saved = sqlx::query(
         "UPDATE directory_config SET transport=$1, discovery=$2, domain=$3, servers=$4, \
          use_global_catalog=$5, base_dn=$6, bind_dn=$7, bind_password_enc=$8, user_filter=$9, \
          login_attributes=$10, ca_bundle_pem=$11, verify_hostname=$12, allow_insecure_tls=$13, \
          plaintext_ack=$14, group_source=$15, cache_ttl_secs=$16, on_directory_down=$17, \
-         default_role=$18::role, jwt_ttl_hours=$19, updated_by=$20, updated_at=now() WHERE id=1",
+         default_role=$18::role, jwt_ttl_hours=$19, updated_by=$20, updated_at=now(), \
+         version = version + 1 WHERE id=1 AND version=$21",
     )
     .bind(transport)
     .bind(&body.discovery)
@@ -175,8 +194,13 @@ pub async fn put_directory_config(
     .bind(&default_role_str)
     .bind(body.jwt_ttl_hours)
     .bind(auth.id)
+    .bind(meta.version)
     .execute(&state.db)
     .await?;
+    if saved.rows_affected() == 0 {
+        // Someone saved between our read and this write.
+        return Err(config_changed(&state, auth.id, "directory.config.update", body.version).await);
+    }
 
     audit(
         &state,
@@ -186,8 +210,42 @@ pub async fn put_directory_config(
         "config saved",
     )
     .await;
-    let cfg = load_config(&state.db).await?;
-    Ok(Json(view_from(&cfg, updated_at_of(&state).await)))
+    Ok(Json(current_view(&state).await?))
+}
+
+/// Record a save or enable refused because it came from a stale copy.
+async fn audit_conflict(
+    state: &AppState,
+    actor: Uuid,
+    action: &str,
+    sent: Option<i64>,
+    current: &RowMeta,
+) {
+    let detail = match sent {
+        Some(v) => format!(
+            "stale version {v}, current is {} (last saved by {})",
+            current.version,
+            current.updated_by.as_deref().unwrap_or("another user")
+        ),
+        None => format!(
+            "config changed during the request, now version {}",
+            current.version
+        ),
+    };
+    audit(state, Some(actor), action, "conflict", &detail).await;
+}
+
+/// The 409 (audited) for a guarded write that updated no row.
+async fn config_changed(
+    state: &AppState,
+    actor: Uuid,
+    action: &str,
+    sent: Option<i64>,
+) -> AppError {
+    if let Ok(current) = optlock::load(&state.db, Settings::Directory).await {
+        audit_conflict(state, actor, action, sent, &current).await;
+    }
+    optlock::conflict(&state.db, Settings::Directory, sent).await
 }
 
 #[utoipa::path(
@@ -273,11 +331,25 @@ pub async fn test_login_directory(
 pub struct EnableParams {
     #[serde(default)]
     pub force: bool,
+    /// The config `version` the caller is looking at. If the config changed
+    /// since, enabling is refused with 409 rather than switching on settings
+    /// the caller has not seen. Omit it to enable whatever is stored.
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 #[utoipa::path(
     post, path = "/admin/directory/enable", tag = "directory", security(("bearer" = [])),
-    responses((status = 200, body = DirectoryConfigView), (status = 400, description = "Not test-gated or incomplete config"), (status = 403, description = "Missing ManageDirectory"))
+    params(
+        ("force" = Option<bool>, Query, description = "Enable without a recent passing connection test"),
+        ("version" = Option<i64>, Query, description = "Config version the caller loaded; a stale one is refused with 409")
+    ),
+    responses(
+        (status = 200, body = DirectoryConfigView),
+        (status = 400, description = "Not test-gated or incomplete config"),
+        (status = 403, description = "Missing ManageDirectory"),
+        (status = 409, description = "The config was changed by someone else after `version` was loaded; directory auth was not enabled")
+    )
 )]
 pub async fn enable_directory(
     State(state): State<AppState>,
@@ -285,6 +357,12 @@ pub async fn enable_directory(
     Query(params): Query<EnableParams>,
 ) -> Result<Json<DirectoryConfigView>, AppError> {
     auth.require(Capability::ManageDirectory)?;
+    // Version first, so the config checked below is the one that gets enabled.
+    let meta = optlock::load(&state.db, Settings::Directory).await?;
+    if let Err(e) = optlock::ensure_current(Settings::Directory, params.version, &meta) {
+        audit_conflict(&state, auth.id, "directory.enable", params.version, &meta).await;
+        return Err(e);
+    }
     let cfg = load_config(&state.db).await?;
 
     // Required fields to actually authenticate.
@@ -313,10 +391,18 @@ pub async fn enable_directory(
         ));
     }
 
-    sqlx::query("UPDATE directory_config SET enabled = true, updated_by = $1, updated_at = now() WHERE id = 1")
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
+    // Applies only to the config that was just checked.
+    let enabled = sqlx::query(
+        "UPDATE directory_config SET enabled = true, updated_by = $1, updated_at = now(), \
+         version = version + 1 WHERE id = 1 AND version = $2",
+    )
+    .bind(auth.id)
+    .bind(meta.version)
+    .execute(&state.db)
+    .await?;
+    if enabled.rows_affected() == 0 {
+        return Err(config_changed(&state, auth.id, "directory.enable", params.version).await);
+    }
     audit(
         &state,
         Some(auth.id),
@@ -325,8 +411,7 @@ pub async fn enable_directory(
         "directory auth enabled",
     )
     .await;
-    let cfg = load_config(&state.db).await?;
-    Ok(Json(view_from(&cfg, updated_at_of(&state).await)))
+    Ok(Json(current_view(&state).await?))
 }
 
 #[utoipa::path(
@@ -338,10 +423,16 @@ pub async fn disable_directory(
     auth: AuthUser,
 ) -> Result<Json<DirectoryConfigView>, AppError> {
     auth.require(Capability::ManageDirectory)?;
-    sqlx::query("UPDATE directory_config SET enabled = false, updated_by = $1, updated_at = now() WHERE id = 1")
-        .bind(auth.id)
-        .execute(&state.db)
-        .await?;
+    // Never version-checked: disabling loses no one's edit, and it is the way
+    // out of a bad config, so a stale page must not be able to block it. It
+    // still counts as a change, so other open copies of the page become stale.
+    sqlx::query(
+        "UPDATE directory_config SET enabled = false, updated_by = $1, updated_at = now(), \
+         version = version + 1 WHERE id = 1",
+    )
+    .bind(auth.id)
+    .execute(&state.db)
+    .await?;
     audit(
         &state,
         Some(auth.id),
@@ -350,8 +441,7 @@ pub async fn disable_directory(
         "directory auth disabled",
     )
     .await;
-    let cfg = load_config(&state.db).await?;
-    Ok(Json(view_from(&cfg, updated_at_of(&state).await)))
+    Ok(Json(current_view(&state).await?))
 }
 
 // ---- SID -> role map admin ----

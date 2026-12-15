@@ -6,6 +6,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Two admins can no longer silently overwrite each other's settings. **Migration
+0018.**
+
+### Added
+- **Optimistic locking on the sitewide settings and the directory config.** Both
+  are single rows that several admins can have open at once; a save used to
+  replace the whole row, so the last one to save discarded a colleague's change
+  without either of them knowing. Each row now has a `version` that goes up by
+  one on every change. `GET /admin/site-settings` and
+  `GET /admin/directory/config` return it, with `updated_by` (the username of
+  whoever changed the row last). Send it back as `version` in the `PUT` body:
+  if the row changed in between, the save is refused with **409** and nothing
+  is written. The 409 `detail` names who changed the settings and when.
+- **`POST /admin/directory/enable?version=N`** refuses (409) to enable a config
+  that changed after the caller loaded it, so directory sign-in is never
+  switched on for settings the caller has not seen. `POST
+  /admin/directory/disable` is never refused.
+- **Dashboard:** the sitewide-settings and directory panels send the version
+  they were filled from. A refused save or enable shows "Not saved — alice
+  changed the directory settings at 14:02 while you had this open" with a
+  **Reload** button; the form is left as typed until you reload. The status
+  line of both panels now also says who made the last change.
+- Refused directory saves and enables are audited (`directory.config.update` /
+  `directory.enable`, outcome `conflict`).
+
+### Changed
+- A save of either settings row is now atomic against the row it was checked
+  on, with or without a `version`: if another save lands while the request is
+  being handled, the request gets 409 instead of writing back a certificate,
+  key or bind password that is no longer the stored one.
+- Enabling the directory now applies only to the config that was validated in
+  the same request (it used to validate, then enable whatever was stored by
+  then).
+
+### Compatibility
+- `version` is optional. A `PUT` or enable without it is applied as before (the
+  last save wins), so existing scripts and API clients keep working; they can
+  only get a 409 if another save lands during their own request.
+- Group quotas, the SID→role map, pool grants and pools are unchanged: they are
+  per-entry adds and removes, not a shared form.
+
 ### Security
 - **A directory login can no longer take over a local account.** Directory
   sign-in used to find its account by the typed login name and overwrite any
