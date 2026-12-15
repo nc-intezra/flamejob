@@ -240,11 +240,11 @@ async fn login(
     }
     // Directory provider (AD/LDAP), when enabled. Returns Ok(None) if disabled;
     // Err (401/403) on a directory auth failure or default-deny.
-    if let Some((id, roles)) =
+    if let Some((id, username, roles)) =
         crate::directory::routes::try_directory_login(&state, &body.username, &body.password)
             .await?
     {
-        let (token, expires_at) = auth::issue_token(&state, id, &body.username, &roles)?;
+        let (token, expires_at) = auth::issue_token(&state, id, &username, &roles)?;
         return Ok(Json(LoginResponse {
             token,
             expires_at,

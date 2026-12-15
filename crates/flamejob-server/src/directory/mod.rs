@@ -7,6 +7,7 @@
 pub mod client;
 pub mod resolve;
 pub mod routes;
+pub mod shadow;
 pub mod util;
 
 use chrono::{DateTime, Utc};

@@ -18,7 +18,7 @@ use flamejob_api::{
 use flamejob_core::{Capability, Role};
 
 use super::client::{self, DirectoryError};
-use super::{load_config, load_role_map, resolve};
+use super::{load_config, load_role_map, resolve, shadow};
 use crate::auth::AuthUser;
 use crate::error::AppError;
 use crate::state::AppState;
@@ -453,15 +453,17 @@ fn describe_dir_error(e: &DirectoryError) -> String {
 /// Attempt a directory login as part of the `/auth/login` provider chain.
 ///
 /// Returns `Ok(None)` when directory auth is disabled (so the caller falls back
-/// to local auth). On a verified directory login it shadow-upserts the user,
-/// syncs `user_roles` to the resolved set, and returns `(user_id, roles)`.
+/// to local auth). On a verified directory login it finds or creates the
+/// user's shadow row by objectSid (refusing a login name held by another
+/// account), syncs `user_roles` to the resolved set, and returns
+/// `(user_id, username, roles)`; `username` is the row's stored name.
 /// Honors `on_directory_down`: fail-closed denies when the directory is
 /// unreachable; default-deny denies when the user maps to no role.
 pub async fn try_directory_login(
     state: &AppState,
     username: &str,
     password: &str,
-) -> Result<Option<(Uuid, Vec<Role>)>, AppError> {
+) -> Result<Option<(Uuid, String, Vec<Role>)>, AppError> {
     let cfg = load_config(&state.db).await?;
     if !cfg.enabled {
         return Ok(None);
@@ -503,17 +505,91 @@ pub async fn try_directory_login(
         ));
     }
 
-    // Shadow-upsert the user and sync roles in one transaction.
+    // Find or create the shadow row in one transaction with the role sync.
+    // Matched by objectSid, never by login name alone: a name that belongs to
+    // a local account or to another directory account is refused (see
+    // `shadow.rs`), so a directory login can never take over a local account.
     let mut tx = state.db.begin().await?;
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO users (username, source, external_sid, disabled) VALUES ($1, 'directory', $2, false) \
-         ON CONFLICT (username) DO UPDATE SET source='directory', external_sid=EXCLUDED.external_sid, disabled=false \
-         RETURNING id",
+    type Row = (Uuid, String, Option<String>, bool);
+    let to_existing = |r: Row| shadow::ExistingUser {
+        id: r.0,
+        source: r.1,
+        external_sid: r.2,
+        disabled: r.3,
+    };
+    let by_sid: Option<Row> = sqlx::query_as(
+        "SELECT id, source, external_sid, disabled FROM users WHERE external_sid = $1 FOR UPDATE",
+    )
+    .bind(&user.sid)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let by_name: Option<Row> = sqlx::query_as(
+        "SELECT id, source, external_sid, disabled FROM users WHERE username = $1 FOR UPDATE",
     )
     .bind(username)
-    .bind(&user.sid)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let by_sid = by_sid.map(to_existing);
+    let by_name = by_name.map(to_existing);
+    let id: Uuid = match shadow::decide(user.sid.as_deref(), by_sid.as_ref(), by_name.as_ref()) {
+        shadow::ShadowDecision::Use(id) => id,
+        shadow::ShadowDecision::Create => {
+            let created: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO users (username, source, external_sid, disabled) \
+                 VALUES ($1, 'directory', $2, false) ON CONFLICT DO NOTHING RETURNING id",
+            )
+            .bind(username)
+            .bind(&user.sid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match created {
+                Some(id) => id,
+                None => {
+                    tx.rollback().await?;
+                    audit(
+                        state,
+                        None,
+                        "directory.login",
+                        "denied",
+                        &format!("login '{username}': concurrent account creation"),
+                    )
+                    .await;
+                    return Err(AppError::Conflict(
+                        "account is being created by another login; try again".into(),
+                    ));
+                }
+            }
+        }
+        shadow::ShadowDecision::Refuse(reason) => {
+            tx.rollback().await?;
+            let existing = by_name
+                .as_ref()
+                .or(by_sid.as_ref())
+                .map(|u| u.id.to_string())
+                .unwrap_or_else(|| "-".into());
+            audit(
+                state,
+                None,
+                "directory.login",
+                "denied",
+                &format!(
+                    "login '{username}' sid {} (existing user {existing}): {reason}",
+                    user.sid.as_deref().unwrap_or("none")
+                ),
+            )
+            .await;
+            let msg = if reason == shadow::REFUSE_DISABLED {
+                "your flamejob account is disabled; ask an administrator"
+            } else {
+                "this login name cannot be used for directory sign-in; ask an administrator"
+            };
+            return Err(AppError::Forbidden(msg.into()));
+        }
+    };
+    let canonical: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -551,7 +627,7 @@ pub async fn try_directory_login(
         &format!("roles={roles:?}"),
     )
     .await;
-    Ok(Some((id, roles)))
+    Ok(Some((id, canonical, roles)))
 }
 
 // ---- directory group -> pool grants (ManageDirectory) ----
