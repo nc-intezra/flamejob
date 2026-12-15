@@ -4,6 +4,34 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **A directory login can no longer take over a local account.** Directory
+  sign-in used to find its account by the typed login name and overwrite any
+  row that had it (`ON CONFLICT (username) DO UPDATE`). An AD user whose
+  sAMAccountName, UPN or mail matched a local username — including the
+  break-glass superadmin — turned that account into a directory account,
+  re-enabled it if it was disabled, and replaced its roles with the AD-mapped
+  ones, while the local password kept working. A directory login now finds its
+  account by objectSid. A login name that belongs to a local account, or to a
+  different directory account, is refused with 403 and audited
+  (`directory.login` / `denied`, with the reason and the existing user id).
+- **Disabled directory accounts stay disabled.** Directory sign-in no longer
+  clears `users.disabled`; a disabled account gets 403.
+
+### Fixed
+- The same directory user signing in under another of their names (UPN instead
+  of sAMAccountName, or different letter case) used to fail with a 500 on the
+  `external_sid` unique constraint. It now signs in to the account created at
+  their first login, and the token carries that account's stored name.
+
+### Upgrade note
+- Accounts already taken over keep their state. To find them:
+  `SELECT username FROM users WHERE source = 'directory' AND password_hash IS NOT NULL;`
+  A row listed there was local before a directory login took it over; review
+  its roles, and its password hash if the local password should no longer work.
+
 ## [2.7.3] - 2026-12-14
 
 Shows why a job failed, and what to try (#79). Errored jobs used to say only
