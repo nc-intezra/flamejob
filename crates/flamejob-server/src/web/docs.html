@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>flamejob API · reference</title>
   <link rel="icon" href="data:," />
-  <!-- RapiDoc renders the OpenAPI document served at ./openapi.json (same origin). -->
-  <script type="module" src="https://unpkg.com/rapidoc@9.3.4/dist/rapidoc-min.js"></script>
+  <!-- RapiDoc renders the OpenAPI document served at ./openapi.json (same origin).
+       RapiDoc 9.3.4 is vendored into the server binary and served from
+       ./docs/rapidoc.js, so this page needs no internet access (no CDN). -->
+  <script type="module" src="./docs/rapidoc.js"></script>
   <style>
     html, body { margin: 0; height: 100%; background: #18191e; }
   </style>

@@ -6,8 +6,11 @@ the WebSocket task stream, runs hashcat chunks, and streams progress, cracked
 hashes and GPU/host telemetry. It is the same binary and the same version as the
 Linux build; only the packaging and service host differ.
 
-This guide covers the NVIDIA GPU worker. CPU-only hosts work too (telemetry
-degrades to CPU/RAM), but the target here is an NVIDIA box.
+This guide covers the NVIDIA GPU worker in flamejob **2.7.3**. CPU-only hosts
+work too (telemetry degrades to CPU/RAM), but the target here is an NVIDIA box.
+A Windows agent runs every attack type the Linux agent does and takes part in
+pools, fair share and job pinning in the same way; the only difference is fan
+control (below).
 
 ## Prerequisites
 
@@ -25,12 +28,16 @@ degrades to CPU/RAM), but the target here is an NVIDIA box.
 1. Run `flamejob-agent-<version>-x64.msi` and accept the UAC prompt. It installs
    `fj-agent.exe` to `C:\Program Files\flamejob`, creates
    `C:\ProgramData\flamejob-agent`, and registers the **flamejob-agent** service
-   (startup type Automatic). The service is **not started yet** — it needs its
-   configuration first.
+   (startup type Automatic, running as LocalSystem). The service is **not
+   started yet** — it needs its configuration first.
 2. Mint a one-time enrollment token on the control plane (needs the
-   **ManageAgents** capability), e.g. `POST /admin/agent-claims {"name":"gpu-box-1"}`.
+   **ManageAgents** capability): **Enroll an agent → Mint claim token** in the
+   dashboard's Administration panel, or `POST /admin/agent-claims {"name":"gpu-box-1"}`.
 3. Edit `C:\ProgramData\flamejob-agent\agent.env` (as Administrator) and set:
    - `FJ_AGENT_SERVER` — the control-plane URL, e.g. `https://control-plane:8443`
+   - `FJ_AGENT_CA_BUNDLE` — only if the control plane's certificate comes from a
+     private / Enterprise CA that isn't in the Windows trust store (uncomment
+     the line and point it at a PEM file)
    - `FJ_AGENT_NAME` — a name for this worker
    - `FJ_AGENT_CLAIM_TOKEN` — the token from step 2 (uncomment the line)
    - `FJ_AGENT_HASHCAT` — the full path to `hashcat.exe` (or leave `hashcat.exe`
@@ -66,8 +73,11 @@ sc start flamejob-agent
 values given (omit a flag to keep the template placeholder). Without `--force`
 it will not overwrite an existing file, so it is safe to re-run.
 
-For a fleet, a unique claim token per host is recommended; a shared token works
-if the control plane permits reuse.
+`write-env` sets only the server URL, name, claim token and hashcat path; add
+any other keys (such as `FJ_AGENT_CA_BUNDLE`) to the file afterwards.
+
+Claim tokens are **single-use**: mint one per host. A token baked into a shared
+image or GPO enrolls the first machine only.
 
 ## Configuration
 
@@ -77,13 +87,17 @@ an explicitly set machine/environment variable overrides the file. Common keys:
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `FJ_AGENT_SERVER` | control-plane base URL | `http://127.0.0.1:8099` |
+| `FJ_AGENT_SERVER` | control-plane base URL (`https://` ⇒ `wss://` task stream) | `http://127.0.0.1:8099` |
+| `FJ_AGENT_CA_BUNDLE` | PEM bundle of extra CAs to trust for an `https://` control plane | — |
+| `FJ_AGENT_INSECURE_TLS` | skip certificate verification — lab only | off |
 | `FJ_AGENT_NAME` | worker name | `agent` |
 | `FJ_AGENT_CLAIM_TOKEN` | one-time enrollment token (first start only) | — |
 | `FJ_AGENT_HASHCAT` | hashcat executable | `hashcat.exe` (on `PATH`) |
 | `FJ_AGENT_WORKLOAD` | hashcat workload profile 1–4 | `3` |
 | `FJ_AGENT_DATA_DIR` | cert/scratch dir | `%ProgramData%\flamejob-agent` |
-| `FJ_AGENT_METRICS_INTERVAL_SECS` | idle telemetry interval | `5` |
+| `FJ_AGENT_METRICS_INTERVAL_SECS` | idle telemetry interval (seconds) | `5` |
+| `FJ_AGENT_NO_GPU_METRICS` | disable `nvidia-smi` telemetry | off |
+| `FJ_LOG` | log level (`info`, `debug`, …) | `info` |
 
 After editing `agent.env`, restart the service (`sc stop flamejob-agent &&
 sc start flamejob-agent`).
@@ -127,6 +141,28 @@ the fans is unavailable. Manage fan curves with the driver or a vendor utility
 (e.g. MSI Afterburner) instead. Overheat protection that stops a job therefore
 does not apply on Windows; rely on the driver's thermal throttling and a sane
 fan curve.
+
+## Upgrading
+
+Run the newer MSI over the old one (interactively or with `msiexec /i … /qn`);
+it upgrades in place and keeps `agent.env` and the enrolled certificate under
+`C:\ProgramData\flamejob-agent`. Check the service is running afterwards
+(`sc query flamejob-agent`). Upgrade agents along with the control plane: a
+2.7.3 agent sends hashcat's exit code and last output lines when a chunk fails,
+which the dashboard uses to explain why a job failed. Older agents keep working,
+but their failures show without detail.
+
+## Security notes
+
+- The service runs as LocalSystem. Everything under
+  `C:\ProgramData\flamejob-agent` — the agent's private key in `pki\`, the
+  downloaded wordlists in `cache\`, the per-chunk hash files in `jobs\` and the
+  hashcat potfile, which collects cracked passwords from every job the agent
+  runs — should stay readable by Administrators and SYSTEM only. Don't add
+  broader permissions, and clear `jobs\` on whatever schedule your retention
+  policy needs.
+- Use `https://` with a verified certificate for `FJ_AGENT_SERVER` anywhere
+  beyond an isolated lab (see `docs/guides/tls.md`).
 
 ## Uninstall
 
