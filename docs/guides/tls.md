@@ -1,15 +1,18 @@
 # TLS for flamejob
 
 flamejob speaks plain HTTP by default and expects transport TLS to be provided
-by the deployment. As of **1.6.0** there are three supported ways to get it, and
-you can mix them (e.g. a proxy in front of the API, native TLS on the dashboard).
+by the deployment. As of **2.7.3** there are four supported ways to get it for
+the API and dashboard, and you can mix them (e.g. a proxy in front of the API,
+native TLS on the dashboard). Agents and the AD/LDAP directory connection have
+their own trust settings, covered at the end.
 
 Agent authentication does **not** depend on transport TLS: an agent proves its
 identity at the application layer by sending its CA-signed certificate in the
 WebSocket `Hello` frame, which the server matches by fingerprint against the
 `agents` table. So terminating TLS at a reverse proxy is safe — it does not
 break mutual authentication, and the `/agent/stream` WebSocket proxies through
-transparently.
+transparently. TLS still matters for agents, though: it is what lets an agent
+know it is talking to *your* control plane (see "Agents over TLS" below).
 
 ## Option 1 — Caddy reverse proxy with automatic Let's Encrypt (recommended)
 
@@ -98,7 +101,9 @@ out.
   non-privileged `[web].https_bind`. If the bind fails, the HTTP dashboard keeps
   running and the settings panel shows "not listening".
 - Because this serves the dashboard over HTTPS, make the API reachable over HTTPS
-  too (Option 2/3 or a proxy) — a browser blocks an HTTPS page calling an HTTP API.
+  too (Option 1–3) — a browser blocks an HTTPS page calling an HTTP API.
+- This option covers the dashboard only; agents and API clients still need one of
+  Options 1–3.
 
 ## Which to choose
 
@@ -134,11 +139,38 @@ FJ_AGENT_CA_BUNDLE=/etc/flamejob-agent/tls/enterprise-ca.pem
 
 `--insecure-tls` (`FJ_AGENT_INSECURE_TLS=1`) disables verification entirely — it
 accepts any certificate and is for lab/testing only; it is logged loudly at
-startup.
+startup. An agent that doesn't verify the server will take work from anyone who
+can intercept its connection — including the hashcat arguments it runs and the
+hash files it writes — so never use it, or plain `ws://`, outside an isolated
+lab. Prefer `--ca-bundle` for a private CA.
+
+The same settings work on the Windows agent: put `FJ_AGENT_CA_BUNDLE` (or, for
+a lab, `FJ_AGENT_INSECURE_TLS`) in `C:\ProgramData\flamejob-agent\agent.env`.
 
 If you terminate TLS at a reverse proxy for the browser (Options 1–2) but cannot
 rebuild/redeploy agents, point agents straight at the plain backend
 (`FJ_AGENT_SERVER=http://backend-host:8443`) on a trusted network instead — the
 agent then speaks `ws://`. Note that this leaves the agent↔server traffic (the
-inline hash lines and cracked results) in cleartext on that network, which is
-why `wss://` is preferred for anything beyond a trusted LAN.
+inline hash lines, cracked results and job arguments) in cleartext and
+unauthenticated on that network, which is why `wss://` is preferred for anything
+beyond a trusted, isolated LAN.
+
+## Directory (AD/LDAP) connections
+
+The directory connection (Administrator Guide §15) has its own TLS settings, set
+in the dashboard's **[directory]** page:
+
+- **Transport** — `ldaps` (implicit TLS on 636, recommended), `starttls` (389
+  upgraded to TLS) or `plaintext`. Plaintext sends the service-account and user
+  passwords in the clear; it must be explicitly acknowledged before it can be
+  enabled, and is for labs only.
+- **CA bundle** — paste the PEM of your Enterprise CA (root and any
+  intermediates) when the domain controllers' certificates aren't from a CA in
+  the server host's trust store. Since 2.5.2 the directory client honours it.
+- **Verify hostname** — leave on. Turning it off still verifies the chain but
+  accepts a certificate whose name doesn't match (useful when you must address a
+  DC by IP or short name).
+- **Allow insecure TLS** — skips verification entirely; lab only.
+
+Run **Test connection** after any change — enabling the directory requires a
+passing test in the last 30 minutes.
