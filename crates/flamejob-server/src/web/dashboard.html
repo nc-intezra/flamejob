@@ -533,6 +533,8 @@
   .form .roles{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--dim)}
   .form button.go{background:var(--accent);border:none;color:var(--on-accent);border-radius:6px;padding:6px 14px;font-weight:600}
   .result{font-family:var(--mono);font-size:12px;color:var(--good);word-break:break-all}
+  .result.stale{word-break:normal}
+  .result.stale .iconbtn{margin-left:4px}
 
   /* ---- login ---- */
   #login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg);
@@ -2532,6 +2534,30 @@ document.getElementById("keysClose").onclick=closeKeys;
 document.getElementById("keysModal").onclick=e=>{ if(e.target.id==="keysModal") closeKeys(); };
 document.getElementById("keysForm").onsubmit=createApiKey;
 
+// ---- optimistic locking for the settings modals ----
+// Each settings GET carries a `version`. A save sends back the version its form
+// was filled from, and the server refuses it (409) if someone saved in between.
+// The version is only ever updated together with the form it describes.
+let SITE_VER=null, DIR_VER=null;
+const savedBy = v => v.updated_at ? `updated ${new Date(v.updated_at).toLocaleString()}`+(v.updated_by?` by ${esc(v.updated_by)}`:"") : "";
+// Explain a refused save and offer to reload. The form is left untouched so
+// the user can note their own edits first.
+async function showStale(out, path, what, verb, reload){
+  let who="someone else", when="";
+  try{
+    const c=await api(path);
+    if(c.updated_by) who=c.updated_by;
+    if(c.updated_at) when=" at "+new Date(c.updated_at).toLocaleTimeString();
+  }catch{}
+  out.style.color="var(--warn)"; out.classList.add("stale");
+  out.textContent=`Not ${verb} — ${who} changed the ${what}${when} while you had this open. `;
+  const b=document.createElement("button");
+  b.type="button"; b.className="iconbtn"; b.textContent="Reload";
+  b.title="Load the current values. Your unsaved edits here will be replaced.";
+  b.onclick=()=>{ out.textContent=""; reload(); };
+  out.appendChild(b);
+}
+
 // ---- sitewide settings (TLS) modal ----
 function openSite(){
   document.getElementById("siteModal").style.display="flex";
@@ -2546,6 +2572,7 @@ async function loadSite(){
   catch(err){ document.getElementById("siteStatus").innerHTML=`<span class="off">couldn't load settings: ${esc(err.message)}</span>`; }
 }
 function renderSiteStatus(s){
+  SITE_VER = s.version;
   document.getElementById("siteHttps").checked = !!s.https_enabled;
   const enabled = s.https_enabled ? `<span class="on">enabled</span>` : `<span class="off">disabled</span>`;
   const listening = !s.https_enabled ? `<span class="off">—</span>`
@@ -2555,12 +2582,13 @@ function renderSiteStatus(s){
   const key = s.has_key ? "stored <span class=\"off\">(encrypted)</span>" : `<span class="off">none</span>`;
   document.getElementById("siteStatus").innerHTML =
     `HTTPS: ${enabled} · ${listening}<br>Certificate: ${cert}<br>Private key: ${key}`+
-    (s.updated_at?`<br><span class="off">updated ${new Date(s.updated_at).toLocaleString()}</span>`:"");
+    (s.updated_at?`<br><span class="off">${savedBy(s)}</span>`:"");
 }
 async function saveSite(e){
   e.preventDefault();
   const out=document.getElementById("siteOut"); out.style.color="var(--bad)"; out.textContent="";
   const body={ https_enabled: document.getElementById("siteHttps").checked };
+  if(SITE_VER!=null) body.version=SITE_VER;
   const cert=document.getElementById("siteCert").value.trim(), key=document.getElementById("siteKey").value.trim();
   if(cert) body.tls_cert_pem=cert;
   if(key) body.tls_key_pem=key;
@@ -2571,7 +2599,10 @@ async function saveSite(e){
     document.getElementById("siteCert").value=""; document.getElementById("siteKey").value="";
     renderSiteStatus(s);
     setTimeout(loadSite, 1200); // the :443 listener rebinds asynchronously
-  }catch(err){ out.style.color="var(--bad)"; out.textContent = err.message || "save failed"; }
+  }catch(err){
+    if(err.status===409) await showStale(out,"/admin/site-settings","sitewide settings","saved",loadSite);
+    else{ out.style.color="var(--bad)"; out.textContent = err.message || "save failed"; }
+  }
   finally{ btn.disabled=false; btn.textContent="Save"; }
 }
 document.getElementById("siteSettingsBtn").onclick=openSite;
@@ -2604,10 +2635,11 @@ async function loadDir(){
   catch(err){ document.getElementById("dirStatus").innerHTML=`<span class="off">couldn't load: ${esc(err.message)}</span>`; }
 }
 function renderDir(c){
+  DIR_VER = c.version;
   const en = c.enabled ? `<span class="on">enabled</span>` : `<span class="off">disabled</span>`;
   const tested = c.last_test_ok_at ? `last good test ${new Date(c.last_test_ok_at).toLocaleString()}` : `<span class="off">never tested</span>`;
   document.getElementById("dirStatus").innerHTML = `Directory auth: ${en} · ${tested}`+
-    (c.updated_at?`<br><span class="off">updated ${new Date(c.updated_at).toLocaleString()}</span>`:"");
+    (c.updated_at?`<br><span class="off">${savedBy(c)}</span>`:"");
   document.getElementById("dirTransport").value = c.transport||"ldaps";
   document.getElementById("dirPlainAck").checked = !!c.plaintext_ack;
   document.getElementById("dirServers").value = (c.servers||[]).join(", ");
@@ -2651,6 +2683,7 @@ function dirBody(){
     jwt_ttl_hours: parseInt(document.getElementById("dirJwt").value||"8",10),
   };
   if(pw) b.bind_password = pw;
+  if(DIR_VER!=null) b.version = DIR_VER;
   return b;
 }
 async function saveDir(e){
@@ -2660,7 +2693,10 @@ async function saveDir(e){
   try{
     renderDir(await api("/admin/directory/config",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(dirBody())}));
     out.style.color="var(--good)"; out.textContent="Saved."; document.getElementById("dirBindPw").value="";
-  }catch(err){ out.textContent=err.message||"save failed"; }
+  }catch(err){
+    if(err.status===409) await showStale(out,"/admin/directory/config","directory settings","saved",loadDir);
+    else out.textContent=err.message||"save failed";
+  }
   finally{ btn.disabled=false; btn.textContent="Save"; }
 }
 async function testDir(){
@@ -2683,9 +2719,14 @@ async function testLoginDir(){
 async function dirToggle(enable){
   const out=document.getElementById("dirOut"); out.style.color="var(--bad)"; out.textContent="";
   try{
-    renderDir(await api(`/admin/directory/${enable?"enable":"disable"}`,{method:"POST"}));
+    // Enable applies only to the config on screen; disable always goes through.
+    const q = enable && DIR_VER!=null ? `?version=${DIR_VER}` : "";
+    renderDir(await api(`/admin/directory/${enable?"enable":"disable"}${q}`,{method:"POST"}));
     out.style.color="var(--good)"; out.textContent=enable?"Enabled.":"Disabled.";
-  }catch(err){ out.textContent=err.message||"failed"; }
+  }catch(err){
+    if(err.status===409) await showStale(out,"/admin/directory/config","directory settings","enabled",loadDir);
+    else out.textContent=err.message||"failed";
+  }
 }
 async function loadMap(){
   try{

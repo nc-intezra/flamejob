@@ -615,18 +615,8 @@ Every route and the capability it requires. The authoritative, always-current co
 | `DELETE /admin/pools/{id}/members/{agent_id}` | `ManageAgents` |
 | `GET /cloud/status` | `ManageCloud` |
 | `GET` / `PUT /admin/site-settings` | `ManageSettings` |
-| `POST /admin/users` | `ManageUsers` (granting `superadmin` also needs the superadmin role) |
-| `GET /admin/directory/config` | `ViewDirectoryConfig` |
-| `PUT /admin/directory/config` | `ManageDirectory` |
-| `POST /admin/directory/test` | `ViewDirectoryConfig` |
-| `POST /admin/directory/test-login` | `ManageDirectory` |
-| `POST /admin/directory/enable` / `disable` | `ManageDirectory` |
-| `GET /admin/directory/role-map` | `ViewDirectoryConfig` |
-| `POST` / `DELETE /admin/directory/role-map` | `ManageDirectory` |
-| `GET /admin/directory/grants` | `ViewDirectoryConfig` |
-| `POST` / `DELETE /admin/directory/grants` | `ManageDirectory` |
-| `GET /admin/directory/quotas` | `ViewDirectoryConfig` |
-| `PUT` / `DELETE /admin/directory/quotas` | `ManageDirectory` |
+| `GET /admin/directory/config`, `POST /admin/directory/test` | `ViewDirectoryConfig` |
+| `PUT /admin/directory/config`, `POST /admin/directory/enable`, `POST /admin/directory/disable` | `ManageDirectory` |
 | `POST /agent/enroll` | none (claim-token gated) |
 | `GET /agent/stream` | agent certificate (WebSocket) |
 | `GET /agent/files/{id}` | agent certificate (`x-agent-cert` header) |
@@ -671,7 +661,9 @@ Invalid input is flagged per token and disables **Submit to agents**. A **sensit
 
 **Agents and Devices** (`ViewStats`). The Agents panel shows each agent with an OS icon (or a status dot) and its status — online, busy, away or error (§7) — with a **Delete** button on offline rows for `ManageAgents`. The Devices panel has one row per GPU and host CPU with temperature, utilisation, fan, P-state, clocks and hashrate; click the **Devices** heading to toggle between a flat list and one tab per host (remembered per browser). Both panels need `ViewStats`, which the admin role doesn't hold, so in 2.7.3 an admin doesn't see them: an admin deletes an agent with `DELETE /agents/{id}` (or a superadmin does it from the panel).
 
-**Administration** (`ManageUsers` or `ManageAgents`). **Enroll an agent** (**Mint claim token**, `ManageAgents`) and **Create a user** (`ManageUsers`; the superadmin role is offered only to a superadmin). `ManageCloud` also gets the **Cloud burst autoscaler** panel (§18).
+**Two admins editing the same settings.** The sitewide settings and the directory (AD/LDAP) connection config are each a single shared row, and several admins can have the panel open at once. Each `GET` returns a `version` (and `updated_by`, the last person to change it); the dashboard sends that version back when you save. If a colleague changed the settings after you opened the panel, your save is **refused** (HTTP 409) instead of overwriting theirs: the panel says who changed them and when, and offers **Reload**. Reloading replaces what you typed with the current values, so note your own edits first, then make them again and save. The same check guards the directory panel's **Enable**, so you can't switch on a connection config you haven't seen; **Disable** is never refused. API clients opt in by sending `version` in the `PUT` body (`?version=` on `POST /admin/directory/enable`); a request without it is applied unconditionally, as before. Refused directory saves and enables are audited with outcome `conflict`.
+
+> **Mixed content:** if you serve the dashboard over HTTPS, the API must also be reachable over HTTPS (front it with TLS or a proxy, per §7) — a browser will block an HTTPS page calling an `http://` API.
 
 **Directory (AD/LDAP)** (`ViewDirectoryConfig`). The **[directory]** link opens the directory page: connection settings, **Test connection**, **Test a login**, the group → role map, **agent pools**, group → pool **Grant**s and fair-share quotas. Admins can view it, test the connection and manage pools (`ManageAgents`); only the superadmin (`ManageDirectory`) can **Save**, **Enable**/**Disable**, test a login, and edit the role map, grants and quotas (§15, §16).
 

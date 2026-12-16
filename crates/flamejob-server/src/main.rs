@@ -12,6 +12,7 @@ mod fill_plan;
 mod hcargs;
 mod metrics;
 mod openapi;
+mod optlock;
 mod pki;
 mod pools;
 mod preempt;
