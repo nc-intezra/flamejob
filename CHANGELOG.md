@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Jobs on the agent fleet could finish without searching their whole keyspace,
+or fail for no reason.** Both affect 2.7.0 to 2.7.3; see "Upgrade note" at the
+end of this section.
+
 Two admins can no longer silently overwrite each other's settings. **Migration
 0018.**
 
@@ -62,12 +66,35 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   clears `users.disabled`; a disabled account gets 403.
 
 ### Fixed
+- **A job is no longer marked `exhausted` while keyspace is left to search.**
+  Since 2.7.0 a job's keyspace is handed out chunk by chunk, but a job was still
+  finished as soon as none of its chunks was pending or running. It could end
+  after one chunk, or without running at all when several jobs were queued, with
+  no error. Now the whole keyspace must have been handed out first. A job found
+  running after a server restart with no open chunk is sized and run again
+  instead of being called `exhausted`.
+- **A failing chunk can no longer end its job as `exhausted`.** The chunk was
+  briefly stored as `failed` before its retry was queued; a scheduler pass in
+  between saw nothing left to do.
+- **A long chunk is no longer killed because another agent is idle.** After a
+  chunk had run 60 seconds, an idle agent was given its tail (speculative
+  re-slice), one of the two was cancelled at once, and the cancel counted as a
+  failure. After three the job ended in `error` with "no reason was reported".
+  Re-slicing is now off by default (new setting `[scheduler].reslice_enabled`)
+  until the cancel is handled properly.
 - The same directory user signing in under another of their names (UPN instead
   of sAMAccountName, or different letter case) used to fail with a 500 on the
   `external_sid` unique constraint. It now signs in to the account created at
   their first login, and the token carries that account's stored name.
 
 ### Upgrade note
+- Fleet jobs that ended `exhausted` on 2.7.0 to 2.7.3 may not have been searched
+  in full. The server log line "job admitted (reservoir)" has each job's
+  `keyspace`; compare it with how far the job got:
+  `SELECT j.id, j.name, max(t.keyspace_offset + t.keyspace_len) FILTER (WHERE t.state = 'done') FROM jobs j LEFT JOIN tasks t ON t.job_id = j.id WHERE j.state = 'exhausted' GROUP BY j.id;`
+  "Clear finished" deletes these chunk records, so check first.
+- A job whose pool has no connected agent now waits in `running` and holds one of
+  the `max_concurrent_jobs` places, where it used to end `exhausted` unsearched.
 - Accounts already taken over keep their state. To find them:
   `SELECT username FROM users WHERE source = 'directory' AND password_hash IS NOT NULL;`
   A row listed there was local before a directory login took it over; review

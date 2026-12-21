@@ -228,6 +228,39 @@ fn task_state_str(s: TaskState) -> &'static str {
     }
 }
 
+/// The state a live status update may write to a chunk's row. A chunk's last
+/// update is stored as still `running`: `finalize_chunk` alone decides whether it
+/// is done, retried or failed. Otherwise the tick loop can run in between, find no
+/// open chunk, and finalize a job whose chunk was about to be retried.
+fn streamed_task_state(s: TaskState) -> TaskState {
+    match s {
+        TaskState::Done | TaskState::Failed => TaskState::Running,
+        other => other,
+    }
+}
+
+/// What the backstop does with a running job that has no open chunk left.
+#[derive(Debug, PartialEq, Eq)]
+enum Backstop {
+    Finalize(&'static str),
+    /// Keyspace is left to hand out: the job is only waiting for a slot.
+    Wait,
+    /// The keyspace is unknown (inputs lost to a restart): size the job again.
+    Resize,
+}
+
+/// `drawn`: whether the whole keyspace was handed out; `None` = keyspace unknown.
+fn backstop_action(total: i32, cracked: i32, drawn: Option<bool>) -> Backstop {
+    if total > 0 && cracked >= total {
+        return Backstop::Finalize("completed");
+    }
+    match drawn {
+        Some(true) => Backstop::Finalize("exhausted"),
+        Some(false) => Backstop::Wait,
+        None => Backstop::Resize,
+    }
+}
+
 /// Split `total` keyspace into (offset, len) chunks. total <= 0 (unknown) yields
 /// a single full-run chunk (len 0 => no --skip/--limit).
 fn plan_chunks(total: i64, chunk_size: i64, max_chunks: i64) -> Vec<(i64, i64)> {
@@ -916,6 +949,9 @@ impl Scheduler {
     /// (`started_at`) check is applied in `execute_assignment` on the parent the
     /// pure planner actually chose.
     async fn reslice_ready(&self, job_id: Uuid) -> bool {
+        if !self.state.cfg.scheduler.reslice_enabled {
+            return false;
+        }
         {
             let cd = self.reslice_cooldown.lock().await;
             if let Some(last) = cd.get(&job_id) {
@@ -1547,7 +1583,7 @@ impl Scheduler {
             )
             .bind(u.progress)
             .bind(u.speed)
-            .bind(task_state_str(u.state))
+            .bind(task_state_str(streamed_task_state(u.state)))
             .bind(task_id)
             .execute(&self.state.db)
             .await;
@@ -1643,15 +1679,18 @@ impl Scheduler {
 
         if last == TaskState::Done {
             let _ = self.set_task(task_id, "done").await;
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM tasks WHERE job_id = $1 AND state = 'pending'",
+            // `running` rows count as open too: a freshly drawn chunk is committed
+            // before it is registered in-flight. On a DB error assume work is left;
+            // the backstop finalizes the job on a later tick.
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM tasks WHERE job_id = $1 AND state IN ('pending','running')",
             )
             .bind(job_id)
             .fetch_one(&self.state.db)
             .await
-            .unwrap_or(0);
+            .unwrap_or(1);
             let others = self.inflight_count_for(job_id).await;
-            if pending == 0 && others == 0 {
+            if open == 0 && others == 0 && self.keyspace_drawn(job_id).await == Some(true) {
                 // Last chunk of the job done: finalize the whole job.
                 let (total, cracked) = self.counts(job_id).await;
                 let st = if total > 0 && cracked >= total {
@@ -1698,10 +1737,12 @@ impl Scheduler {
             let _ = self.set_task(task_id, "pending").await; // re-run this chunk
             tracing::warn!(%job_id, %task_id, attempts, %reason, "chunk failed; retrying");
         } else {
-            let _ = self.set_task(task_id, "failed").await;
-            self.cancel_inflight_for(job_id).await;
+            // The job's state first: its row is still `running` here, so the
+            // backstop cannot finalize the job as exhausted in between.
             let msg = chunk_failure_message(attempts, &reason);
             self.set_job_terminal(job_id, "error", Some(&msg)).await;
+            let _ = self.set_task(task_id, "failed").await;
+            self.cancel_inflight_for(job_id).await;
         }
     }
 
@@ -1801,6 +1842,8 @@ impl Scheduler {
 
     /// Finalize any job stuck in `running` with no pending/running chunks left
     /// and nothing in flight (a backstop for finalize_chunk, e.g. after restart).
+    /// Having no open chunk is not enough: keyspace that was never handed out must
+    /// not be reported as searched (see [`backstop_action`]).
     async fn finalize_completed_jobs(&self) {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT j.id FROM jobs j WHERE j.state = 'running' \
@@ -1815,13 +1858,35 @@ impl Scheduler {
                 continue;
             }
             let (total, cracked) = self.counts(job_id).await;
-            let st = if total > 0 && cracked >= total {
-                "completed"
-            } else {
-                "exhausted"
-            };
-            self.set_job_terminal(job_id, st, None).await;
+            match backstop_action(total, cracked, self.keyspace_drawn(job_id).await) {
+                Backstop::Finalize(st) => self.set_job_terminal(job_id, st, None).await,
+                Backstop::Wait => {}
+                Backstop::Resize => {
+                    let _ = sqlx::query(
+                        "UPDATE jobs SET state = 'queued' WHERE id = $1 AND state = 'running'",
+                    )
+                    .bind(job_id)
+                    .execute(&self.state.db)
+                    .await;
+                }
+            }
         }
+    }
+
+    /// Whether every keyspace unit of a job has been handed out as a chunk.
+    /// `None` = the keyspace is not known (inputs not in memory). The local
+    /// runner plans all its chunks up front, so it is always `Some(true)`.
+    async fn keyspace_drawn(&self, job_id: Uuid) -> Option<bool> {
+        if !self.remote_fleet {
+            return Some(true);
+        }
+        let (total_keyspace, _) = self.job_sizing(job_id).await?;
+        Some(
+            !self
+                .reservoir_for(job_id, total_keyspace)
+                .await
+                .has_reservoir(),
+        )
     }
 
     async fn set_job_terminal(&self, job_id: Uuid, state: &str, error: Option<&str>) {
@@ -1999,7 +2064,42 @@ mod tests {
         assert!(super::chunk_failure_message(1, "x").contains("(1 attempt)"));
     }
 
-    use super::{plan_chunks, project_eta, sizing_outcome, SizingOutcome, MAX_SIZING_FAILURES};
+    use super::{
+        backstop_action, plan_chunks, project_eta, sizing_outcome, streamed_task_state, Backstop,
+        SizingOutcome, MAX_SIZING_FAILURES,
+    };
+    use flamejob_core::TaskState;
+
+    #[test]
+    fn backstop_never_exhausts_a_job_with_keyspace_left() {
+        // Keyspace not handed out yet: wait for a slot, whatever was cracked.
+        assert_eq!(backstop_action(10, 0, Some(false)), Backstop::Wait);
+        assert_eq!(backstop_action(10, 9, Some(false)), Backstop::Wait);
+        // Unknown keyspace (after a restart) is not a finished job either.
+        assert_eq!(backstop_action(10, 0, None), Backstop::Resize);
+        // Everything handed out and nothing open.
+        assert_eq!(
+            backstop_action(10, 9, Some(true)),
+            Backstop::Finalize("exhausted")
+        );
+        // Every hash cracked: done, however much keyspace is left.
+        for drawn in [Some(true), Some(false), None] {
+            assert_eq!(
+                backstop_action(10, 10, drawn),
+                Backstop::Finalize("completed")
+            );
+        }
+        // An empty hashlist is never "completed".
+        assert_eq!(backstop_action(0, 0, Some(false)), Backstop::Wait);
+    }
+
+    #[test]
+    fn a_chunks_last_update_leaves_its_row_open() {
+        assert_eq!(streamed_task_state(TaskState::Done), TaskState::Running);
+        assert_eq!(streamed_task_state(TaskState::Failed), TaskState::Running);
+        assert_eq!(streamed_task_state(TaskState::Running), TaskState::Running);
+        assert_eq!(streamed_task_state(TaskState::Paused), TaskState::Paused);
+    }
 
     #[test]
     fn unsized_job_waits_for_an_agent_and_fails_only_after_repeated_silence() {
