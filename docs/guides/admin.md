@@ -342,7 +342,7 @@ Connected agents (§7) push their own device telemetry up the WebSocket — whil
 | `0016_cloud_instances` | Cloud instances, hashlist sensitivity |
 | `0017_job_error_detail` | Per-chunk failure detail, archived job error |
 
-To upgrade, back up (below), deploy the new binaries and restart; new migrations apply on boot. Migrations are forward-only — to roll back, restore the database backup taken before the upgrade. Upgrade agents along with the server (§19).
+To upgrade, back up (below), deploy the new binaries and restart; new migrations apply on boot. Migrations are forward-only — to roll back, restore the database backup taken before the upgrade. Agents measure each job's size: one from 2.7.3 or earlier leaves out the job's custom arguments, so a newer server refuses its answer for such jobs and they end in `error`. Upgrade agents along with the server (§19).
 
 **Backup and restore.** Back up the PostgreSQL database (e.g. `pg_dump`) together with the key material in `/etc/flamejob` (`jwt.key`, `plain.key`, `flamejob.toml`) and the server's `data_dir` — which holds the `pki/` CA and uploaded `files/`. Restoring the database without those keys leaves tokens and cracked plaintext unusable.
 
