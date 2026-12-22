@@ -110,6 +110,11 @@ pub struct SchedulerCfg {
     /// anti-thrash cooldown). Default 60.
     #[serde(default = "default_reslice_cooldown_secs")]
     pub reslice_cooldown_secs: i64,
+    /// Carve a speculative tail off a running chunk for an idle agent. Off by
+    /// default: cancelling the losing side is still counted as a chunk failure,
+    /// so a healthy job ends in `error` after three cancels.
+    #[serde(default)]
+    pub reslice_enabled: bool,
 }
 
 fn default_target_secs() -> u64 {
@@ -343,6 +348,7 @@ impl Default for Config {
                 chunk_max_len: default_chunk_max_len(),
                 cold_rate: default_cold_rate(),
                 reslice_cooldown_secs: default_reslice_cooldown_secs(),
+                reslice_enabled: false,
             },
             telemetry: TelemetryCfg {
                 enabled: true,

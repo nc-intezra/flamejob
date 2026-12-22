@@ -23,9 +23,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
   `children`. Surfaced on a selected job as **run again** and **history**. See
   [Job lifecycle](#job-lifecycle) below.
 - **Fleet-wide fan-out** — a job spreads across every eligible agent at start
-  (`config.fanout = spread`, the default; `single` pins to one agent), and a
-  speculative tail re-slice hands a nearly-finished job's straggling chunks to
-  idle agents.
+  (`config.fanout = spread`, the default; `single` pins to one agent). A
+  speculative tail re-slice, which hands a nearly-finished job's straggling
+  chunks to idle agents, is off by default.
 - **Mid-flight scaling and burst** — widen a running job across more local
   agents and/or burst it onto cloud GPUs under a machine cap and a per-job spend
   cap (`POST /jobs/{id}/scale`, **speed up** in the dashboard; scheduling
