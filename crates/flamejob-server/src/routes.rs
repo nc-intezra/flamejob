@@ -653,11 +653,12 @@ async fn submit_job_core(
     .bind(&lineage_kind)
     .execute(&state.db)
     .await?;
-    let total: i32 = sqlx::query_scalar("SELECT total FROM hashlists WHERE id = $1")
-        .bind(hashlist_id)
-        .fetch_optional(&state.db)
-        .await?
-        .unwrap_or(0);
+    let (total, hash_type): (i32, Option<i32>) =
+        sqlx::query_as("SELECT total, hash_type FROM hashlists WHERE id = $1")
+            .bind(hashlist_id)
+            .fetch_optional(&state.db)
+            .await?
+            .unwrap_or((0, None));
     state.publish(Event::JobUpdated {
         job_id: id,
         state: JobState::Queued,
@@ -669,6 +670,8 @@ async fn submit_job_core(
         id,
         name,
         hashlist_id,
+        hash_type,
+        hash_type_name: type_name(hash_type),
         state: JobState::Queued,
         priority,
         priority_override: None,
@@ -734,7 +737,9 @@ async fn rerun_job(
         custom_raw: body.custom_raw.clone(),
         wordlist_file_id: body.wordlist_file_id,
         wordlist_file_id2: body.wordlist_file_id2,
+        rule_file_ids: body.rule_file_ids.clone(),
         extra_args: body.extra_args.clone(),
+        extend: body.extend_to_len.is_some(),
     };
     // A wordlist named in the body must be an ingested wordlist file.
     for wid in [body.wordlist_file_id, body.wordlist_file_id2]
@@ -756,6 +761,19 @@ async fn rerun_job(
         }
     }
     let (mut cfg, attack_mode) = rerun_prefill::merge_config(&parent_cfg, parent_attack_mode, &ov);
+    if let Some(rules) = &body.rule_file_ids {
+        if body.custom_raw.is_some() || body.arg_mode == Some(ArgMode::FullCustom) {
+            return Err(AppError::BadRequest(
+                "rule_file_ids can't be combined with a full command — put the rules in custom_raw with -r".into(),
+            ));
+        }
+        // Refuse here so a preview says so too, rather than dropping them below.
+        if !rules.is_empty() && attack_mode != 0 {
+            return Err(AppError::BadRequest(format!(
+                "rule files can only be used with a wordlist attack (-a 0), not -a {attack_mode}"
+            )));
+        }
+    }
     // Changing the attack drops the parent's inputs the new attack does not
     // use, so the clone's stored config says what it actually runs (rules only
     // apply to -a 0; a mask means nothing to a pure wordlist attack; and so on).
@@ -783,6 +801,63 @@ async fn rerun_job(
     }
 
     let mut warnings: Vec<String> = Vec::new();
+    // Likewise the inherited flags the new attack can't take (--increment and
+    // custom charsets need a mask attack, -j/-k a combinator), which the submit
+    // would refuse. Flags sent in this request are left for it to judge.
+    if attack_mode != parent_attack_mode
+        && cfg.arg_mode != ArgMode::FullCustom
+        && body.extra_args.is_none()
+    {
+        let (kept, dropped) = crate::hcargs::split_inapplicable(&cfg.extra_args, attack_mode);
+        if !dropped.is_empty() {
+            let needs_charset = cfg.mask.as_deref().is_some_and(|m| {
+                rerun_prefill::parse_mask(m)
+                    .iter()
+                    .any(|t| matches!(t, rerun_prefill::MaskToken::Custom(_)))
+            });
+            if needs_charset {
+                return Err(AppError::BadRequest(format!(
+                    "the mask uses a custom charset (?1 to ?4), which only works with a mask attack (-a 3), not -a {attack_mode}; enter a mask without one"
+                )));
+            }
+            warnings.push(format!(
+                "flags that don't apply to -a {attack_mode} are left out: {}",
+                dropped.join(" ")
+            ));
+            cfg.extra_args = kept;
+        }
+    }
+    // Rule files: one named in the body must be an ingested rule file. An
+    // inherited one may have been deleted since the parent ran; the scheduler
+    // skips a missing rule file, so say so instead of running it differently in
+    // silence. (A full-custom command names its own files, checked on submit.)
+    if !cfg.rule_file_ids.is_empty() && cfg.arg_mode != ArgMode::FullCustom {
+        let kinds: std::collections::HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, kind::text FROM files WHERE id = ANY($1)",
+        )
+        .bind(&cfg.rule_file_ids)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .collect();
+        for rid in &cfg.rule_file_ids {
+            match kinds.get(rid).map(String::as_str) {
+                Some("rule") => {}
+                Some(k) if body.rule_file_ids.is_some() => {
+                    return Err(AppError::BadRequest(format!(
+                        "file {rid} is a {k}, not a rule file"
+                    )))
+                }
+                None if body.rule_file_ids.is_some() => {
+                    return Err(AppError::BadRequest(format!("rule file {rid} not found")))
+                }
+                None => warnings.push(format!(
+                    "this job's rule file {rid} has been deleted; the new job would run without it"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
     let mut provenance: Option<String> = None;
     let mut new_keyspace_preview: Option<String> = None;
 
@@ -808,7 +883,9 @@ async fn rerun_job(
                 &format!("#{parent_id}"),
             )
             .map_err(AppError::BadRequest)?;
-            // Apply the plan to the clone's config.
+            // Apply the plan to the clone's config. The parent's own increment
+            // flags would search the shorter lengths again, so they go first.
+            cfg.extra_args = crate::hcargs::without_increment(&cfg.extra_args);
             match &prev.plan {
                 rerun_prefill::AntiRedundancyPlan::LengthOnlyMask { mask, extra_args }
                 | rerun_prefill::AntiRedundancyPlan::IncrementFrom {
@@ -866,6 +943,7 @@ async fn rerun_job(
     }
 
     let effective_mask = cfg.mask.clone();
+    let effective_rule_file_ids = cfg.rule_file_ids.clone();
 
     // --- Preview short-circuit (no job created) ---------------------------------
     if body.preview {
@@ -874,6 +952,7 @@ async fn rerun_job(
             Json(RerunResponse {
                 job: None,
                 effective_mask,
+                effective_rule_file_ids,
                 new_keyspace_preview,
                 provenance,
                 warnings,
@@ -923,6 +1002,7 @@ async fn rerun_job(
         Json(RerunResponse {
             job: Some(job),
             effective_mask,
+            effective_rule_file_ids,
             new_keyspace_preview,
             provenance,
             warnings,
@@ -1019,6 +1099,7 @@ async fn job_lineage(
                 name: name.clone(),
                 attack_mode: *am,
                 config_summary,
+                rule_file_ids: cfg.rule_file_ids,
                 searched_keyspace: searched,
                 parent_job_id: *parent,
                 lineage_kind: kind.clone(),
@@ -1060,6 +1141,7 @@ async fn job_lineage(
                 name,
                 attack_mode: am,
                 config_summary,
+                rule_file_ids: cfg.map(|c| c.rule_file_ids).unwrap_or_default(),
                 searched_keyspace,
                 parent_job_id: parent,
                 lineage_kind: kind,
@@ -1404,12 +1486,12 @@ async fn list_job_history(
     auth.require(Capability::ViewJobs)?;
     let rows: Vec<JobHistAgg> = sqlx::query_as(
         "SELECT j.id, j.name, j.hashlist_id, j.state::text, h.cracked, h.total, \
-                j.created_at, j.finished_at, false AS archived \
+                j.created_at, j.finished_at, false AS archived, h.hash_type \
            FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id \
           WHERE j.state IN ('completed','exhausted','cancelled','error') \
          UNION ALL \
          SELECT a.id, a.name, a.hashlist_id, a.state::text, h.cracked, h.total, \
-                a.created_at, a.finished_at, true AS archived \
+                a.created_at, a.finished_at, true AS archived, h.hash_type \
            FROM job_history a JOIN hashlists h ON h.id = a.hashlist_id \
           WHERE a.id NOT IN (SELECT id FROM jobs) \
           ORDER BY finished_at DESC NULLS LAST, created_at DESC",
@@ -1422,6 +1504,8 @@ async fn list_job_history(
             id: r.0,
             name: r.1,
             hashlist_id: r.2,
+            hash_type: Some(r.9),
+            hash_type_name: type_name(Some(r.9)),
             state: parse_job_state(&r.3),
             cracked: r.4,
             total: r.5,
@@ -1443,6 +1527,7 @@ type JobHistAgg = (
     chrono::DateTime<chrono::Utc>,
     Option<chrono::DateTime<chrono::Utc>>,
     bool,
+    i32,
 );
 
 #[utoipa::path(
@@ -1589,7 +1674,33 @@ async fn job_diagnosis(
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 pub struct PatchJob {
-    pub priority: i32,
+    /// New priority (lower runs first). Live jobs only.
+    #[serde(default)]
+    pub priority: Option<i32>,
+    /// New name: 1 to 200 characters on one line, trimmed. Allowed in any state,
+    /// including while the job runs and after it was cleared to the history.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Longest job name a rename accepts, in characters.
+const MAX_JOB_NAME_CHARS: usize = 200;
+
+/// Trim and check a new job name (pure). `Err` says what is wrong with it.
+fn clean_job_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("the job name can't be empty".into());
+    }
+    if name.chars().count() > MAX_JOB_NAME_CHARS {
+        return Err(format!(
+            "the job name is too long (at most {MAX_JOB_NAME_CHARS} characters)"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the job name can't contain line breaks or control characters".into());
+    }
+    Ok(name.to_string())
 }
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
@@ -1601,7 +1712,12 @@ pub struct PinRequest {
 #[utoipa::path(
     patch, path = "/jobs/{id}", tag = "jobs", security(("bearer" = [])),
     params(("id" = Uuid, Path, description = "Job id")), request_body = PatchJob,
-    responses((status = 204, description = "Priority updated"))
+    responses(
+        (status = 204, description = "Job updated"),
+        (status = 400, description = "Nothing to change, or an invalid name"),
+        (status = 403, description = "Missing SubmitJobs"),
+        (status = 404, description = "Job to rename not found")
+    )
 )]
 async fn patch_job(
     State(state): State<AppState>,
@@ -1610,11 +1726,74 @@ async fn patch_job(
     Json(body): Json<PatchJob>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Capability::SubmitJobs)?;
-    sqlx::query("UPDATE jobs SET priority = $1 WHERE id = $2")
-        .bind(body.priority)
-        .bind(id)
-        .execute(&state.db)
+    let name = body
+        .name
+        .as_deref()
+        .map(clean_job_name)
+        .transpose()
+        .map_err(AppError::BadRequest)?;
+    if name.is_none() && body.priority.is_none() {
+        return Err(AppError::BadRequest(
+            "nothing to change: send a name, a priority, or both".into(),
+        ));
+    }
+    let mut tx = state.db.begin().await?;
+    // The name is a label only (chunks and results are keyed by id), so it is
+    // safe to change while the job is running.
+    let live: Option<(String, String)> = sqlx::query_as(
+        "WITH old AS (SELECT id, name FROM jobs WHERE id = $1 FOR UPDATE) \
+         UPDATE jobs j SET name = COALESCE($2, j.name), priority = COALESCE($3, j.priority) \
+           FROM old WHERE j.id = old.id RETURNING old.name, j.state::text",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(body.priority)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(name) = name else {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let (old_name, live_state) = match live {
+        Some((old, st)) => (old, Some(st)),
+        None => {
+            // Cleared from the queue: the job lives on in the history only.
+            let old: Option<String> = sqlx::query_scalar(
+                "WITH old AS (SELECT id, name FROM job_history WHERE id = $1 FOR UPDATE) \
+                 UPDATE job_history a SET name = $2 FROM old WHERE a.id = old.id \
+                 RETURNING old.name",
+            )
+            .bind(id)
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let old = old.ok_or_else(|| AppError::NotFound("job not found".into()))?;
+            if body.priority.is_some() {
+                return Err(AppError::BadRequest(
+                    "this job was cleared from the queue, so it has no priority to change".into(),
+                ));
+            }
+            (old, None)
+        }
+    };
+    if old_name != name {
+        sqlx::query(
+            "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \
+             VALUES ($1, 'job.rename', 'job', $2, 'ok', $3)",
+        )
+        .bind(auth.id)
+        .bind(id.to_string())
+        .bind(serde_json::json!({ "old": old_name, "new": name }))
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
+    if let Some(st) = live_state {
+        state.publish(Event::JobUpdated {
+            job_id: id,
+            state: parse_job_state(&st),
+        });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2511,56 +2690,68 @@ fn parse_job_state(s: &str) -> JobState {
     serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(JobState::Queued)
 }
 
-const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text, j.priority, j.created_at, \
+/// hashcat's name for a job's hash type, for the API views.
+fn type_name(hash_type: Option<i32>) -> Option<String> {
+    hash_type
+        .and_then(flamejob_core::hash_type_name)
+        .map(str::to_string)
+}
+
+const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text AS state, j.priority, j.created_at, \
     j.est_completion, \
     COALESCE((SELECT SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
         ELSE t.progress*GREATEST(t.keyspace_len,1)::float8 END) \
         / NULLIF(SUM(GREATEST(t.keyspace_len,1)),0) FROM tasks t WHERE t.job_id=j.id),0)::float8 AS progress, \
     COALESCE((SELECT SUM(speed) FROM tasks t WHERE t.job_id=j.id AND t.state='running'),0)::int8 AS speed, \
-    h.cracked, h.total, j.pinned_agent_id, ap.name, j.priority_override, j.preempt_state, \
-    j.parent_job_id \
+    h.cracked, h.total, j.pinned_agent_id, ap.name AS pinned_agent, j.priority_override, \
+    j.preempt_state, j.parent_job_id, h.hash_type \
     FROM jobs j JOIN hashlists h ON h.id=j.hashlist_id \
     LEFT JOIN agents ap ON ap.id=j.pinned_agent_id";
 
-type JobAgg = (
-    Uuid,
-    String,
-    Uuid,
-    String,
-    i32,
-    chrono::DateTime<chrono::Utc>,
-    Option<chrono::DateTime<chrono::Utc>>,
-    f64,
-    i64,
-    i32,
-    i32,
-    Option<Uuid>,
-    Option<String>,
-    Option<i32>,
-    Option<String>,
-    Option<Uuid>,
-);
+/// One `JOB_SELECT` row (matched by column name).
+#[derive(sqlx::FromRow)]
+struct JobAgg {
+    id: Uuid,
+    name: String,
+    hashlist_id: Uuid,
+    state: String,
+    priority: i32,
+    created_at: chrono::DateTime<chrono::Utc>,
+    est_completion: Option<chrono::DateTime<chrono::Utc>>,
+    progress: f64,
+    speed: i64,
+    cracked: i32,
+    total: i32,
+    pinned_agent_id: Option<Uuid>,
+    pinned_agent: Option<String>,
+    priority_override: Option<i32>,
+    preempt_state: Option<String>,
+    parent_job_id: Option<Uuid>,
+    hash_type: i32,
+}
 
 fn job_view(r: JobAgg) -> JobView {
     JobView {
-        id: r.0,
-        name: r.1,
-        hashlist_id: r.2,
-        state: parse_job_state(&r.3),
-        priority: r.4,
-        priority_override: r.13,
-        preempt_state: r.14,
-        created_at: r.5,
-        est_completion: r.6,
-        progress: r.7,
-        speed: r.8,
-        cracked: r.9,
-        total: r.10,
-        pinned_agent_id: r.11,
-        pinned_agent: r.12,
+        id: r.id,
+        name: r.name,
+        hashlist_id: r.hashlist_id,
+        hash_type: Some(r.hash_type),
+        hash_type_name: type_name(Some(r.hash_type)),
+        state: parse_job_state(&r.state),
+        priority: r.priority,
+        priority_override: r.priority_override,
+        preempt_state: r.preempt_state,
+        created_at: r.created_at,
+        est_completion: r.est_completion,
+        progress: r.progress,
+        speed: r.speed,
+        cracked: r.cracked,
+        total: r.total,
+        pinned_agent_id: r.pinned_agent_id,
+        pinned_agent: r.pinned_agent,
         // Filled in by the handler from the live agent hub (see running_agents).
         running_agents: Vec::new(),
-        parent_job_id: r.15,
+        parent_job_id: r.parent_job_id,
     }
 }
 
@@ -2630,6 +2821,28 @@ async fn list_job_tasks(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod job_name_tests {
+    use super::{clean_job_name, MAX_JOB_NAME_CHARS};
+
+    #[test]
+    fn trims_and_accepts_ordinary_names() {
+        assert_eq!(
+            clean_job_name("  corp NTLM – q4 ").unwrap(),
+            "corp NTLM – q4"
+        );
+        // The limit counts characters, not bytes.
+        assert!(clean_job_name(&"é".repeat(MAX_JOB_NAME_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn refuses_empty_too_long_and_multi_line_names() {
+        assert!(clean_job_name("   ").is_err());
+        assert!(clean_job_name(&"a".repeat(MAX_JOB_NAME_CHARS + 1)).is_err());
+        assert!(clean_job_name("one\ntwo").is_err());
+    }
 }
 
 #[cfg(test)]

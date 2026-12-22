@@ -5,6 +5,8 @@ use uuid::Uuid;
 pub struct JobRow {
     pub id: Uuid,
     pub name: String,
+    /// Label of the hash type being cracked, e.g. "NTLM (-m 1000)".
+    pub hash_type: String,
     pub state: String,
     pub priority: i32,
     pub progress: f64,
@@ -72,6 +74,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "corp NTLM dump".into(),
+                hash_type: flamejob_core::hash_type_label(1000),
                 state: "running".into(),
                 priority: 50,
                 progress: 0.62,
@@ -83,6 +86,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "md5 leak set".into(),
+                hash_type: flamejob_core::hash_type_label(0),
                 state: "running".into(),
                 priority: 40,
                 progress: 0.23,
@@ -94,6 +98,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "wifi handshakes".into(),
+                hash_type: flamejob_core::hash_type_label(22000),
                 state: "queued".into(),
                 priority: 100,
                 progress: 0.0,
@@ -105,6 +110,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "vpn hashes q3".into(),
+                hash_type: flamejob_core::hash_type_label(5300),
                 state: "completed".into(),
                 priority: 60,
                 progress: 1.0,
@@ -116,6 +122,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "legacy sha1".into(),
+                hash_type: flamejob_core::hash_type_label(100),
                 state: "exhausted".into(),
                 priority: 70,
                 progress: 1.0,
@@ -127,6 +134,7 @@ impl Dashboard {
             JobRow {
                 id: Uuid::new_v4(),
                 name: "oracle set".into(),
+                hash_type: flamejob_core::hash_type_label(112),
                 state: "error".into(),
                 priority: 55,
                 progress: 0.44,

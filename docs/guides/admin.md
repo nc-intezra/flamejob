@@ -587,7 +587,7 @@ Every route and the capability it requires. The authoritative, always-current co
 | `POST /jobs/clear` | `SubmitJobs` |
 | `GET /jobs/history` | `ViewJobs` |
 | `GET /jobs/{id}` | `ViewJobs` |
-| `PATCH /jobs/{id}` (priority) | `SubmitJobs` |
+| `PATCH /jobs/{id}` (name, priority) | `SubmitJobs` |
 | `GET /jobs/{id}/tasks` | `ViewJobs` |
 | `GET /jobs/{id}/lineage` | `ViewJobs` |
 | `GET /jobs/{id}/diagnosis` | `ViewJobs` |
@@ -644,9 +644,10 @@ flamejob ships a browser dashboard alongside the TUI. It is a static single-page
 
 **Header.** The header holds the theme picker (Design themes Mission Control — the default — Tufte Dense and Workbench; Classic themes Dark, Light and OLED; remembered per browser), a **[sitewide settings]** link for `ManageSettings`, a **[directory]** link for `ViewDirectoryConfig`, and the username, which opens a menu with **API docs** and **API keys**; **Log out** sits beside it, and the running version is shown in the footer. ⌘K / Ctrl-K opens a command palette (navigate, refresh, switch theme, jump to a job) in every theme. Mission Control adds a KPI strip and an **Active alarms** list (hot devices, exhausted jobs, offline agents, queue depth); Tufte Dense adds sparklines and a fleet strip; Workbench adds resizable panes.
 
-**Jobs.** The Jobs panel toggles between **Active** (the live queue) and **Completed** (every finished job, including ones archived by **Clear finished**). Selecting a job opens its panel with **Chunks** (per-chunk progress, speed and agent) and, for `ViewPlaintext`, **Cracked** (hash → plaintext). Depending on capability, a selected job also offers:
+**Jobs.** The Jobs panel toggles between **Active** (the live queue) and **Completed** (every finished job, including ones archived by **Clear finished**), and shows the hash type each job is cracking. Selecting a job opens its panel with **Chunks** (per-chunk progress, speed and agent) and, for `ViewPlaintext`, **Cracked** (hash → plaintext). Depending on capability, a selected job also offers:
 
-- **Run this job again** (`SubmitJobs`) — same again, longer passwords (extends a mask to a longer length, optionally covering every length in between, without repeating what the parent searched), or a different attack or inputs, with a preview of the new mask and keyspace before anything is created. The clone records its parent.
+- **Run this job again** (`SubmitJobs`) — same again, longer passwords (extends a mask to a longer length, optionally covering every length in between, without repeating what the parent searched), or a different attack or inputs, with a preview of the new mask and keyspace before anything is created. Rule files can be added or removed when the new job is a wordlist attack. The clone records its parent.
+- **Rename** (`SubmitJobs`) — in any state, including archived jobs; audited as `job.rename`.
 - **History** (`ViewJobs`) — the jobs it came from (**Came from**) and the jobs re-run from it.
 - **Sensitive** toggle (`Ingest`) — keep the job's hashlist off cloud machines (§9).
 - **Priority override and preempt** (`ManageScheduling`) — a priority box (blank clears it) and **preempt → requeue** / **preempt → cancel** buttons, each asking for a reason for the audit log (§17).

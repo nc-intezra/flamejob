@@ -46,7 +46,7 @@ The token is cached at `~/.config/flamejob/token` and reused by later commands a
 
 The **Jobs** panel has two tabs:
 
-- **Active** — the live queue: each job's state, progress, speed, ETA and the agents running it. Select a job to see its **Chunks** — per-chunk progress, speed and agent.
+- **Active** — the live queue: each job's hash type, state, progress, speed, ETA and the agents running it. Select a job to see its **Chunks** — per-chunk progress, speed and agent.
 - **Completed** — every finished job, including ones cleared from the live queue, with their cracked / total counts. The passwords themselves need the operator role, so as a viewer you see the counts but not the plaintext.
 
 **history** on a selected job shows the job it was re-run from (**Came from**) and any jobs re-run from it.

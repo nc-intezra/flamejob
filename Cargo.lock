@@ -956,6 +956,7 @@ dependencies = [
  "clap",
  "flamejob-api",
  "flamejob-client",
+ "flamejob-core",
  "serde",
  "serde_json",
  "tokio",
