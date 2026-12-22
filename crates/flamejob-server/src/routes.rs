@@ -1763,10 +1763,24 @@ pub async fn delete_agent(
     // current_devices rows (migration 0013) ON DELETE CASCADE — so its GPUs also
     // leave the fleet/device view — and jobs.pinned_agent_id ON DELETE SET NULL
     // (a pinned job simply loses its pin).
+    let mut tx = state.db.begin().await?;
     sqlx::query("DELETE FROM agents WHERE id = $1")
         .bind(id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    // Devices last reported before migration 0013 carry no agent_id, so the
+    // cascade misses them and an old agent's GPUs would stay in the fleet view.
+    // Match those on their "{agent}/{device}" name, unless an agent that is still
+    // enrolled could own them (names are not unique).
+    sqlx::query(
+        "DELETE FROM current_devices d WHERE d.agent_id IS NULL \
+         AND starts_with(d.name, $1 || '/') \
+         AND NOT EXISTS (SELECT 1 FROM agents a WHERE starts_with(d.name, a.name || '/'))",
+    )
+    .bind(&name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     // Privileged mutation → audit it.
     let _ = sqlx::query(
         "INSERT INTO audit_events (actor_user_id, action, target_type, target_id, outcome, detail) \

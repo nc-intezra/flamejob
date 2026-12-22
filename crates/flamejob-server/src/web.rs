@@ -180,3 +180,31 @@ fn render_dashboard(cfg: &Config) -> String {
     });
     DASHBOARD_HTML.replace("\"__FJCFG__\"", &blob.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DASHBOARD_HTML;
+
+    /// A value written into an inline handler is parsed as HTML first, so a quote
+    /// in it ends the attribute: the agent Delete button never worked because of
+    /// that, and a crafted name could add its own handler. Use `data-*` + `esc()`
+    /// and attach the handler in script.
+    #[test]
+    fn dashboard_puts_no_values_in_inline_handlers() {
+        for (n, line) in DASHBOARD_HTML.lines().enumerate() {
+            for (at, _) in line.match_indices(" on") {
+                let rest = &line[at + 3..];
+                let event = rest.bytes().take_while(u8::is_ascii_lowercase).count();
+                let Some(value) = rest[event..].strip_prefix("=\"") else {
+                    continue;
+                };
+                let value = value.split('"').next().unwrap_or_default();
+                assert!(
+                    event == 0 || !value.contains("${"),
+                    "dashboard.html:{}: value in an inline handler: {line}",
+                    n + 1
+                );
+            }
+        }
+    }
+}
