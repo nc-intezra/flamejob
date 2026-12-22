@@ -272,6 +272,7 @@
   .flow-prev{font-size:12px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:0 0 10px;line-height:1.5}
   .flow-prev .mono{font-family:var(--mono)}
   .flow-warn{color:var(--warn)} .flow-bad{color:var(--bad)}
+  .flow-list{margin:0 0 8px;padding-left:18px;font-size:13px;line-height:1.5}
   .flow-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .flow-note{font-size:12px;border:1px dashed var(--border);border-radius:8px;padding:8px 10px;margin:0 0 10px;color:var(--dim)}
   .lin-sec{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;margin:12px 0 4px}
@@ -513,7 +514,9 @@
   .ctl{display:flex;gap:6px}
   .ctl button{background:var(--panel2);border:1px solid var(--border);color:var(--ink);border-radius:6px;padding:3px 9px;font-size:12px}
   .agDel{background:var(--panel2);border:1px solid var(--border);color:var(--bad);border-radius:6px;padding:3px 10px;font-size:11px}
-  .agDel:hover{background:var(--bad);border-color:var(--bad);color:var(--on-accent)}
+  .agDel:hover:not(:disabled){background:var(--bad);border-color:var(--bad);color:var(--on-accent)}
+  .agDel:disabled{opacity:.6;cursor:not-allowed}
+  .agDel.big{border-color:var(--bad);padding:7px 12px;font-size:12px;font-weight:600}
   .ctl button:hover{border-color:var(--accent);color:var(--accent)}
   .ctl button.danger:hover{border-color:var(--bad);color:var(--bad)}
 
@@ -1620,7 +1623,7 @@ function renderAgents(agents){
     // would just re-enroll; the server rejects deleting a live one too.
     const offline = a.status!=="online" && a.status!=="busy";
     const act = (manage && offline)
-      ? `<button class="agDel" title="Delete this agent (retire a replaced/unused agent)" onclick="deleteAgent('${a.id}', ${JSON.stringify(a.name)})">Delete</button>`
+      ? `<button class="agDel" data-id="${esc(a.id)}" title="Delete this agent (retire a replaced/unused agent)" aria-label="Delete agent ${esc(a.name)}">Delete</button>`
       : (manage ? `<span class="dim" title="Online agents can't be deleted — take it offline first">—</span>` : "");
     return `<tr>
     <td>${agentDot(a.status, a.name, a.os)}</td><td class="dim mono">${esc(a.status)}</td>
@@ -1629,16 +1632,58 @@ function renderAgents(agents){
     <td class="num">${act}</td></tr>`;
   }).join("");
 }
-async function deleteAgent(id, name){
-  if(!confirm(`Delete agent "${name}"?\n\nThis removes it from the available agents list and from any pools. Jobs pinned to it lose their pin. This cannot be undone.`)) return;
-  try{
-    await api("/agents/"+id, {method:"DELETE"});
-    LAST_AGENTS = await api("/agents");
-    renderAgents(LAST_AGENTS);
-  }catch(err){
-    alert("Could not delete agent: " + (err && err.message ? err.message : err));
-  }
+// Ask before deleting an agent entry. Names are not unique (a box that enrolled
+// again leaves its old entry behind), so show what tells this entry apart and
+// what goes with it.
+const agWhen = d => d ? new Date(d).toLocaleString() : "";
+function agAgo(d){ const n=Math.floor((Date.now()-new Date(d))/86400000); return n<1?"today":n===1?"1 day ago":n+" days ago"; }
+async function openDeleteAgent(id){
+  const a=(LAST_AGENTS||[]).find(x=>x.id===id); if(!a) return;
+  const twins=(LAST_AGENTS||[]).filter(x=>x.id!==id && x.name===a.name).length;
+  openFlow("Delete agent · "+a.name, `
+    <div class="flow-prev">
+      <div>Status: <b>${esc(a.status)}</b></div>
+      <div>Last seen: <b>${a.last_seen?`${esc(agWhen(a.last_seen))} (${agAgo(a.last_seen)})`:"never connected"}</b></div>
+      <div>Enrolled: ${esc(agWhen(a.enrolled_at))}</div>
+      <div>ID: <span class="mono">${esc(a.id)}</span></div>
+    </div>
+    ${twins?`<div class="flow-note"><span class="flow-warn">${twins===1?"Another entry has":twins+" other entries have"} this name.</span> Check the dates above before deleting.</div>`:""}
+    <div id="agDelFx"><div class="dim">checking pools and pinned jobs…</div></div>
+    <div class="flow-actions" style="margin-top:12px"><button class="agDel big" id="agDelGo" disabled>Delete agent</button><button class="iconbtn" id="agDelCancel">Cancel</button></div>
+    <div class="result" id="agDelOut" role="alert"></div>`);
+  const fx=document.getElementById("agDelFx"), go=document.getElementById("agDelGo"), out=document.getElementById("agDelOut"), cancel=document.getElementById("agDelCancel");
+  cancel.onclick=closeFlow; cancel.focus();
+  const [pools,jobs]=await Promise.all([ api("/admin/pools").catch(()=>null), can("view_jobs") ? api("/jobs").catch(()=>null) : null ]);
+  if(!fx.isConnected) return; // closed, or another dialog took its place
+  const li=[];
+  if(pools){
+    const mine=pools.filter(p=>(p.agent_ids||[]).includes(id));
+    if(mine.length) li.push(`It leaves ${mine.length===1?"pool":"pools"} ${mine.map(p=>`<b>${esc(p.name)}</b>${p.agent_ids.length===1?` <span class="flow-warn">(then empty)</span>`:""}`).join(", ")}.`);
+  } else li.push(`<span class="flow-warn">Could not check its pools.</span> It leaves any it belongs to.`);
+  if(jobs){
+    const n=jobs.filter(j=>j.pinned_agent_id===id && ["queued","assigned","running","paused"].includes(j.state)).length;
+    if(n) li.push(`<span class="flow-warn">${n===1?"1 unfinished job is":n+" unfinished jobs are"} pinned to it.</span> Without the pin, ${n===1?"it":"they"} can run on any agent the owner may use.`);
+  } else li.push(`<span class="flow-warn">Could not check for pinned jobs.</span> Any job pinned to it loses the pin.`);
+  li.push("GPUs it last reported leave the Devices panel. Finished jobs, cracked results and device history are kept.");
+  li.push("The machine can't reconnect as this entry. To use it again, enroll it with a new claim token.");
+  fx.innerHTML=`<ul class="flow-list">${li.map(x=>`<li>${x}</li>`).join("")}</ul><p class="modal-sub" style="margin:0">This can't be undone.</p>`;
+  go.disabled=false;
+  go.onclick=async()=>{
+    go.disabled=true; out.textContent="";
+    let gone=false;
+    try{ await api("/agents/"+id,{method:"DELETE"}); }
+    catch(err){
+      if(err.status!==404){ out.style.color="var(--bad)"; out.textContent="Not deleted: "+(err.detail||explainError(err)); go.disabled=false; return; }
+      gone=true; // someone else deleted it first
+    }
+    if(out.isConnected) closeFlow();
+    flash(gone ? `agent "${a.name}" was already deleted` : `deleted agent "${a.name}"`);
+    tick();
+  };
 }
+document.getElementById("agBody").addEventListener("click", e=>{
+  const b=e.target.closest(".agDel"); if(b) openDeleteAgent(b.getAttribute("data-id"));
+});
 
 // ---- admin panel (manage_agents / manage_users) ----
 function renderAdmin(){

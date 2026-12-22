@@ -28,6 +28,11 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   changed the directory settings at 14:02 while you had this open" with a
   **Reload** button; the form is left as typed until you reload. The status
   line of both panels now also says who made the last change.
+- **Dashboard: deleting an agent asks first, with the details.** The dialog shows
+  the entry's status, when it was last seen (or that it never connected), when it
+  enrolled and its ID, warns if another entry has the same name, and lists what
+  goes with it: pools (and any left empty), unfinished jobs pinned to it, and its
+  GPUs in the Devices panel.
 - Refused directory saves and enables are audited (`directory.config.update` /
   `directory.enable`, outcome `conflict`).
 
@@ -39,6 +44,13 @@ Two admins can no longer silently overwrite each other's settings. **Migration
 - Enabling the directory now applies only to the config that was validated in
   the same request (it used to validate, then enable whatever was stored by
   then).
+- **The agent Delete button works.** It did nothing when clicked, for any agent:
+  the quotes around the agent's name broke the button's script.
+  `DELETE /agents/{id}` was not affected.
+- **Deleting an agent from before 2.4.0 also removes its GPUs.** Devices last
+  reported before migration 0013 were not linked to their agent and stayed in the
+  Devices panel. They are now matched by name, unless an agent that is still
+  enrolled could own them.
 
 ### Compatibility
 - `version` is optional. A `PUT` or enable without it is applied as before (the
@@ -60,6 +72,9 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   (`directory.login` / `denied`, with the reason and the existing user id).
 - **Disabled directory accounts stay disabled.** Directory sign-in no longer
   clears `users.disabled`; a disabled account gets 403.
+- **An agent's name can no longer add script to the dashboard.** The same quoting
+  fault let whoever enrolled an agent (which needs a claim token) pick a name that
+  ran script in the browser of an admin viewing the Agents panel.
 
 ### Fixed
 - The same directory user signing in under another of their names (UPN instead
