@@ -1,7 +1,7 @@
 # TLS for flamejob
 
 flamejob speaks plain HTTP by default and expects transport TLS to be provided
-by the deployment. As of **2.7.3** there are four supported ways to get it for
+by the deployment. As of **2.7.4** there are four supported ways to get it for
 the API and dashboard, and you can mix them (e.g. a proxy in front of the API,
 native TLS on the dashboard). Agents and the AD/LDAP directory connection have
 their own trust settings, covered at the end.

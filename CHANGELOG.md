@@ -4,14 +4,17 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.7.4] - 2026-12-21
 
-**Jobs on the agent fleet could finish without searching their whole keyspace,
-or fail for no reason.** Both affect 2.7.0 to 2.7.3; see "Upgrade note" at the
-end of this section.
+**Upgrade the server and every agent together.** On 2.7.0 to 2.7.3, jobs on the
+agent fleet could end `exhausted` without searching their whole keyspace, or fail
+with "no reason was reported" (#85). Jobs with `-O` or `-S` were sized wrongly
+(#86). See "Upgrade note" for how to find the jobs to run again.
 
-Two admins can no longer silently overwrite each other's settings. **Migration
-0018.**
+Also: a directory login can no longer take over a local account (#82), two admins
+can no longer overwrite each other's settings (#83), agents can be deleted from
+the dashboard (#87), and `/docs` works without internet access (#81).
+**Migration 0018.**
 
 ### Added
 - **Optimistic locking on the sitewide settings and the directory config.** Both
@@ -48,13 +51,6 @@ Two admins can no longer silently overwrite each other's settings. **Migration
 - Enabling the directory now applies only to the config that was validated in
   the same request (it used to validate, then enable whatever was stored by
   then).
-- **The agent Delete button works.** It did nothing when clicked, for any agent:
-  the quotes around the agent's name broke the button's script.
-  `DELETE /agents/{id}` was not affected.
-- **Deleting an agent from before 2.4.0 also removes its GPUs.** Devices last
-  reported before migration 0013 were not linked to their agent and stayed in the
-  Devices panel. They are now matched by name, unless an agent that is still
-  enrolled could own them.
 
 ### Compatibility
 - `version` is optional. A `PUT` or enable without it is applied as before (the
@@ -110,6 +106,13 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   `-O` with a wordlist (`-a 0`) was not affected.
 - `--increment`, which hashcat cannot split into chunks, is now refused when the
   job is sized instead of after three failed runs.
+- **The agent Delete button works.** It did nothing when clicked, for any agent:
+  the quotes around the agent's name broke the button's script.
+  `DELETE /agents/{id}` was not affected.
+- **Deleting an agent from before 2.4.0 also removes its GPUs.** Devices last
+  reported before migration 0013 were not linked to their agent and stayed in the
+  Devices panel. They are now matched by name, unless an agent that is still
+  enrolled could own them.
 
 ### Upgrade note
 - Fleet jobs that ended `exhausted` on 2.7.0 to 2.7.3 may not have been searched

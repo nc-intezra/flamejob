@@ -6,7 +6,7 @@ the WebSocket task stream, runs hashcat chunks, and streams progress, cracked
 hashes and GPU/host telemetry. It is the same binary and the same version as the
 Linux build; only the packaging and service host differ.
 
-This guide covers the NVIDIA GPU worker in flamejob **2.7.3**. CPU-only hosts
+This guide covers the NVIDIA GPU worker in flamejob **2.7.4**. CPU-only hosts
 work too (telemetry degrades to CPU/RAM), but the target here is an NVIDIA box.
 A Windows agent runs every attack type the Linux agent does and takes part in
 pools, fair share and job pinning in the same way; the only difference is fan
@@ -147,10 +147,11 @@ fan curve.
 Run the newer MSI over the old one (interactively or with `msiexec /i … /qn`);
 it upgrades in place and keeps `agent.env` and the enrolled certificate under
 `C:\ProgramData\flamejob-agent`. Check the service is running afterwards
-(`sc query flamejob-agent`). Upgrade agents along with the control plane: a
-2.7.3 agent sends hashcat's exit code and last output lines when a chunk fails,
-which the dashboard uses to explain why a job failed. Older agents keep working,
-but their failures show without detail.
+(`sc query flamejob-agent`). Upgrade agents along with the control plane: with
+an agent from 2.7.3 or earlier, a 2.7.4 server ends jobs that have custom
+arguments in `error`. Start the service again after the server restarts
+(`sc start flamejob-agent`): the agent stops when the server goes away, and the
+recovery actions above don't cover a normal stop.
 
 ## Security notes
 

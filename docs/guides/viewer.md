@@ -4,7 +4,7 @@
 
 This guide is for **viewers** — people who need to watch flamejob without changing anything. As a viewer you can see the job queue and each job's progress, see finished jobs and why a failed job failed, follow live updates, and read device, agent and host metrics. You cannot submit, control or re-run jobs, upload or import data, or read cracked plaintext — those need the operator role (see the **Operator Guide**), and running the system is covered in the **Administrator Guide**.
 
-This guide documents flamejob **2.7.3**. You'll use the browser dashboard, the `fj` command-line client and the `flamejob-tui` terminal dashboard in read-only fashion, against a `flamejobd` an admin has deployed.
+This guide documents flamejob **2.7.4**. You'll use the browser dashboard, the `fj` command-line client and the `flamejob-tui` terminal dashboard in read-only fashion, against a `flamejobd` an admin has deployed.
 
 ## 2. Concepts primer
 

@@ -6,8 +6,9 @@ flamejob is a distributed hashcat job queue. A single control-plane service, `fl
 
 This guide is for the people who stand that system up and keep it running: the **superadmin** (the local break-glass account) and **admin** roles, plus anyone responsible for deployment, configuration, users, the directory, the agent fleet, cloud bursting and monitoring. Running and watching jobs day to day is covered in the **Operator Guide** and the **Viewer Guide**; transport TLS has its own guide (`docs/guides/tls.md`), as does the Windows worker (`docs/guides/windows-agent.md`).
 
-It documents flamejob **2.7.3**. The main changes since the 1.x guides:
+It documents flamejob **2.7.4**. The main changes since the 1.x guides:
 
+- **2.7.4** — fleet jobs no longer end `exhausted` before their whole keyspace is searched, or fail with "no reason was reported"; jobs with custom arguments are sized with them; a directory login can't take over a local account; settings saves are refused if someone else changed them first (migration `0018`); the agent **Delete** button works. Upgrade every agent too (§19).
 - **2.7.3** — a failed chunk now records hashcat's exit code and last output lines, and the dashboard's error popup explains the likely cause (`GET /jobs/{id}/diagnosis`, migration `0017`). Upgrade agents too (§19).
 - **2.7.2** — dashboard screens for **run again**, **history** and **speed up**; all five attack types in the structured submit form; per-hashlist **sensitivity** that keeps a hashlist off cloud machines; an admin can no longer create a superadmin; a fix for jobs being marked `exhausted` without running.
 - **2.7.0 / 2.7.1** — re-run and extend a job (`POST /jobs/{id}/rerun`), fleet-wide fan-out by default, mid-flight scale and cloud burst (`POST /jobs/{id}/scale`); a CORS fix for dashboard Save buttons.
@@ -51,7 +52,7 @@ All state lives in one PostgreSQL database. Cracking is performed by hashcat, in
 4. Work runs as hashcat invocations with `--skip` / `--limit`, locally or on agents. Progress, speed, recovered counts, cracked hashes and device telemetry stream back as it runs. A **speculative** re-slice, which lets an idle agent take the tail of a slow last chunk, exists but is off by default (`[scheduler].reslice_enabled`).
 5. Recovered plaintext is encrypted and stored. The job finishes `completed` — or early, as soon as every hash is cracked — and can also end `exhausted`, `cancelled` or `error`. A chunk that fails is retried; when it keeps failing, the job's error records the number of attempts and hashcat's last output (hash material redacted).
 
-**How you observe it.** Live job and task events are published on `GET /events` (SSE). Device and host metrics are readable at `GET /devices` and exported for Prometheus at `GET /metrics`. Privileged actions are written to the `audit_events` table: priority overrides and preemption, scaling and cloud scale actions, re-runs, sensitivity changes, agent deletion, refused superadmin grants, and directory sign-ins and changes. In 2.7.3 successful user creation, API keys, pool changes and site-settings changes are not yet audited. The full endpoint list is in §12.
+**How you observe it.** Live job and task events are published on `GET /events` (SSE). Device and host metrics are readable at `GET /devices` and exported for Prometheus at `GET /metrics`. Privileged actions are written to the `audit_events` table: priority overrides and preemption, scaling and cloud scale actions, re-runs, sensitivity changes, agent deletion, refused superadmin grants, and directory sign-ins and changes. Successful user creation, API keys, pool changes and site-settings changes are not yet audited. The full endpoint list is in §12.
 
 ## 4. Deployment & installation
 
@@ -63,11 +64,11 @@ There are four ways to run flamejob; the `.deb` packages are the recommended pat
 
 ```
 # control-plane host
-sudo apt install ./flamejob-server_2.7.3-1_amd64.deb \
-                 ./flamejob-cli_2.7.3-1_amd64.deb \
-                 ./flamejob-tui_2.7.3-1_amd64.deb
+sudo apt install ./flamejob-server_2.7.4-1_amd64.deb \
+                 ./flamejob-cli_2.7.4-1_amd64.deb \
+                 ./flamejob-tui_2.7.4-1_amd64.deb
 # a GPU worker
-sudo apt install ./flamejob-agent_2.7.3-1_amd64.deb
+sudo apt install ./flamejob-agent_2.7.4-1_amd64.deb
 ```
 
 Installing `flamejob-server` sets up a complete server: it creates the `flamejob` system user, generates `jwt.key` and `plain.key` (mode 600), writes a default **local-mode** `/etc/flamejob/flamejob.toml` (mode 640, only if one isn't already present, so upgrades keep your edits), installs the systemd unit, and **enables** the service. It does not *start* it — the database must be reachable first (see First boot). Edit the config for an external database or the remote runner before starting. `apt purge flamejob-server` removes the generated config and keys.
@@ -92,7 +93,7 @@ sudo deploy/install.sh
 
 It checks for `hashcat`/`nvidia-smi`; creates the `flamejob` user; builds the binaries if they aren't already installed (this needs the Rust toolchain) and installs them to `/usr/bin`; asks whether PostgreSQL is `local` or `external`; **requires PostgreSQL 16** — it verifies an external DSN's server version or a local PG 16 install and stops with guidance if it can't confirm one (override with `FLAMEJOB_SKIP_PG_CHECK=1`); asks for a directory type (`none`/`ad`/`openldap` — the answer is not used; the directory is configured at runtime from the dashboard, §15); generates the keys; writes `/etc/flamejob/flamejob.toml`; and installs and enables the systemd unit. Like the package, it enables but does not *start* the service.
 
-> **Tighten the config file after `install.sh`.** In 2.7.3 the installer writes `flamejob.toml` — which carries the JWT secret inline — with default permissions (world-readable). Restrict it before first start: `sudo chown flamejob:flamejob /etc/flamejob/flamejob.toml && sudo chmod 640 /etc/flamejob/flamejob.toml`. The `.deb` already does this.
+> **Tighten the config file after `install.sh`.** The installer writes `flamejob.toml` — which carries the JWT secret inline — with default permissions (world-readable). Restrict it before first start: `sudo chown flamejob:flamejob /etc/flamejob/flamejob.toml && sudo chmod 640 /etc/flamejob/flamejob.toml`. The `.deb` already does this.
 
 The unit runs `flamejobd` as the `flamejob` user with `FLAMEJOB_CONFIG=/etc/flamejob/flamejob.toml`, restarts on failure, and grants `CAP_NET_BIND_SERVICE` so the optional HTTPS listener can bind :443 (§13).
 
@@ -178,11 +179,11 @@ In practice:
 
 **Creating users.** In the dashboard, the **Create a user** form (Administration panel) creates a local account with a username, a password and one or more roles. The same operation is `POST /admin/users` (requires `ManageUsers`). Only a **superadmin can grant the superadmin role**: since 2.7.2 a request from anyone else that includes it is refused with `403` before anything is written, and the attempt is audited (`user.create` / `denied`). The `fj` CLI handles login and identity (`fj login`, `fj whoami`) but does not wrap user creation.
 
-> In 2.7.3 the server does not enforce a minimum password length — an empty password is accepted at creation and at login. Always set a real password; there is no API to change it afterwards.
+> The server does not enforce a minimum password length — an empty password is accepted at creation and at login. Always set a real password; there is no API to change it afterwards.
 
 **The break-glass superadmin.** The `superadmin` seeded on first boot (§4) is a local account for bootstrapping and emergencies. Once it exists, log in as it and create named admin and operator accounts rather than sharing it. flamejob ships account *creation* but not a password-change, disable or delete endpoint, so rotating a password — or disabling any account — is a database operation today (the `users` table carries a `disabled` flag that login and API keys honour; a password is an Argon2 PHC string in `users.password_hash`). Treat that as the current rotation path until later releases add self-service.
 
-**Directory users.** With AD/LDAP enabled, directory users sign in with their directory credentials; their roles come from the groups they belong to, recomputed at every login. See §15, including the account-takeover caveat for 2.7.3.
+**Directory users.** With AD/LDAP enabled, directory users sign in with their directory credentials; their roles come from the groups they belong to, recomputed at every login. See §15, including how to find local accounts taken over by a directory sign-in before 2.7.4.
 
 ## 7. Managing the agent fleet (distributed mode)
 
@@ -219,7 +220,7 @@ Log verbosity is set with `FJ_LOG`. Note the agent's default `--server` port (`8
 
 **Monitoring the fleet.** The dashboard's Agents panel (shown to roles with `ViewStats`) lists every enrolled worker with an OS icon (Linux or Windows; a plain dot for agents that haven't reported an OS) and its status. The same list is `GET /agents` (requires `ViewStats` or `ManageAgents`), whose `status` field is one of `online` (connected and usable), `busy` (connected, fully loaded), `away` (not connected — including enrolled agents that never connected) or `error` (reported an error such as a GPU over-temperature trip, or certificate revoked).
 
-**Retiring an agent.** `DELETE /agents/{id}` (requires `ManageAgents`, audited) — the **Delete** button on an offline row — removes an agent that has been replaced or is no longer used, along with its pool memberships, any job pins and its GPUs in the device view. The dashboard asks first: it shows when the entry was last seen, when it enrolled and its ID (names are not unique), and which pools and unfinished pinned jobs are affected. A job that loses its pin can run on any agent its owner may use. In releases up to 2.7.3 the button does nothing when clicked; use the API there. An online agent is refused with `409`; stop it first. (The Agents panel needs `ViewStats`, so in 2.7.3 an admin uses the API; a superadmin can use the panel.) Device history in `metric_samples` is kept.
+**Retiring an agent.** `DELETE /agents/{id}` (requires `ManageAgents`, audited) — the **Delete** button on an offline row — removes an agent that has been replaced or is no longer used, along with its pool memberships, any job pins and its GPUs in the device view. The dashboard asks first: it shows when the entry was last seen, when it enrolled and its ID (names are not unique), and which pools and unfinished pinned jobs are affected. A job that loses its pin can run on any agent its owner may use. In releases up to 2.7.3 the button does nothing when clicked; use the API there. An online agent is refused with `409`; stop it first. (The Agents panel needs `ViewStats`, so an admin uses the API; a superadmin can use the panel.) Device history in `metric_samples` is kept.
 
 **Transport security.** Agent identity does **not** depend on transport TLS: the agent WebSocket (`/agent/stream`) and the agent file-download endpoint (`/agent/files/{id}`) authenticate at the *application* layer — the agent presents its issued certificate and the server matches it by fingerprint. But the stream carries hash lines, cracked results and the hashcat arguments the agent will run, so anything beyond a trusted LAN should use `https://` / `wss://` with a verified certificate (`--ca-bundle` for a private CA), never `--insecure-tls` or plain `ws://`. Ways to give the control plane TLS (full walkthrough in `docs/guides/tls.md`):
 
@@ -307,7 +308,7 @@ Connected agents (§7) push their own device telemetry up the WebSocket — whil
 
 **Encrypted at rest.** Recovered plaintext is encrypted (AES-256-GCM) before it is written to the database and decrypted only when read back through `GET /hashlists/{id}/cracked`, which requires `ViewPlaintext`. The same key protects the TLS private key stored by Sitewide settings and the directory service-bind password. The key comes from `[crypto].plaintext_key_file`; the package and installer generate one (`/etc/flamejob/plain.key`, a random 256-bit key).
 
-> If `plaintext_key_file` is unset **or the file is missing**, 2.7.3 silently falls back to a key derived from `jwt_secret`; after the key changes, previously stored plaintext reads back as an empty string with no error. Always configure a real key file, keep it with your backups, and never change it on a live system.
+> If `plaintext_key_file` is unset **or the file is missing**, the server silently falls back to a key derived from `jwt_secret`; after the key changes, previously stored plaintext reads back as an empty string with no error. Always configure a real key file, keep it with your backups, and never change it on a live system.
 
 **Login tokens.** JWTs are signed with `[auth].jwt_secret` (the installer writes `/etc/flamejob/jwt.key`). Keep it secret and stable: changing it invalidates every outstanding token, and the built-in default (`dev-insecure-change-me`) must never reach production. API keys are validated against the database and are not affected by a secret change (§14).
 
@@ -323,7 +324,7 @@ Connected agents (§7) push their own device telemetry up the WebSocket — whil
 
 **Logs.** The server logs through `tracing`; set the level with the `FJ_LOG` environment variable (e.g. `FJ_LOG=debug`). Remember that the one-time break-glass password is emitted here, at warn level, on first boot.
 
-**Migrations and upgrades.** The schema is managed by the bundled migrations, which run automatically when `flamejobd` starts — there is no separate migrate step. 2.7.3 ships `0001_init` through `0017_job_error_detail`:
+**Migrations and upgrades.** The schema is managed by the bundled migrations, which run automatically when `flamejobd` starts — there is no separate migrate step. 2.7.4 ships `0001_init` through `0018_settings_version`:
 
 | Migration | Adds |
 | --- | --- |
@@ -342,6 +343,7 @@ Connected agents (§7) push their own device telemetry up the WebSocket — whil
 | `0015_speculative_chunks` | Speculative tail chunks, chunk start time |
 | `0016_cloud_instances` | Cloud instances, hashlist sensitivity |
 | `0017_job_error_detail` | Per-chunk failure detail, archived job error |
+| `0018_settings_version` | Version number on the sitewide settings and directory config |
 
 To upgrade, back up (below), deploy the new binaries and restart; new migrations apply on boot. Migrations are forward-only — to roll back, restore the database backup taken before the upgrade. Agents measure each job's size: one from 2.7.3 or earlier leaves out the job's custom arguments, so a newer server refuses its answer for such jobs and they end in `error`. Upgrade agents along with the server (§19).
 
@@ -363,7 +365,9 @@ To upgrade, back up (below), deploy the new binaries and restart; new migrations
 
 **A job failed (`error`).** Click its state in the dashboard (Active or Completed tab, or the job panel) to open the diagnosis: what happened, the likely cause with suggested fixes, and each failed chunk with the agent that ran it, its number of tries and its last error. **Copy details** copies it all for a ticket. The same data is `GET /jobs/{id}/diagnosis` (requires `ViewJobs`). Jobs that failed before 2.7.3, or on agents older than 2.7.3, show "the cause was not recorded" — upgrade the agents and run the job again.
 
-**A job finished `exhausted` instantly.** Before 2.7.2 a job could be marked `exhausted` without running when no agent had a free slot to size it. 2.7.2 fixed that, but jobs already mis-marked are unchanged: they are `exhausted` jobs with no chunk rows. Run them again. If it still happens on 2.7.3, check that the job's pool has a connected agent — in 2.7.3 a job whose pool has no connected agent can still be reported `exhausted` without running.
+**A job finished `exhausted` too soon.** Up to 2.7.3 a fleet job could be marked `exhausted` after searching only part of its keyspace, or none of it. 2.7.4 fixed that, but jobs already mis-marked are unchanged; §19 says how to find them. Run them again.
+
+**A job stays in `running` with no chunks.** Its pool probably has no connected agent (check `GET /agents`). Since 2.7.4 such a job waits instead of being called `exhausted`, and holds one of the `max_concurrent_jobs` places while it does. Connect an agent, or cancel the job.
 
 **A job stays `queued`.** It is not admitted until an eligible agent has a free slot. Check that agents are online, that the job's owner is granted a pool containing a connected agent (§16), that its hashlist isn't sensitive while only cloud agents are available, and that `max_concurrent_jobs` isn't already reached.
 
@@ -379,7 +383,7 @@ To upgrade, back up (below), deploy the new binaries and restart; new migrations
 
 ### Command-line reference (all tools)
 
-flamejob ships four executables. `flamejobd` and `flamejob-tui` take no subcommands and are driven by configuration and environment variables; `fj-agent` takes flags plus two platform subcommands (`setup-xorg` on Linux, `service` on Windows); `fj` is the subcommand-based client. Every documented flag and variable below is exhaustive for 2.7.3 — if a capability isn't listed here, it isn't exposed on the CLI. Several newer features (re-run, scaling, pools, sensitivity, the directory) are available only in the dashboard and the API.
+flamejob ships four executables. `flamejobd` and `flamejob-tui` take no subcommands and are driven by configuration and environment variables; `fj-agent` takes flags plus two platform subcommands (`setup-xorg` on Linux, `service` on Windows); `fj` is the subcommand-based client. Every documented flag and variable below is exhaustive for 2.7.4 — if a capability isn't listed here, it isn't exposed on the CLI. Several newer features (re-run, scaling, pools, sensitivity, the directory) are available only in the dashboard and the API.
 
 #### `flamejobd` — control-plane server
 
@@ -488,7 +492,7 @@ Run with no subcommand it is the worker daemon; enrollment and connection are au
 
 Subcommands: `fj-agent setup-xorg [flags]` (Linux, run as root — below) and, on Windows, `fj-agent service install|uninstall|start|stop|write-env` (`docs/guides/windows-agent.md`). Log verbosity is set with `FJ_LOG`, as for `flamejobd`.
 
-**Reporting why a chunk failed.** A 2.7.3 agent sends hashcat's exit code and its last 25 output lines (hash material redacted) with every failed chunk and failed keyspace probe; the server stores them for the diagnosis view. Older agents still work with a 2.7.3 server, but their failures show without detail.
+**Reporting why a chunk failed.** An agent from 2.7.3 or later sends hashcat's exit code and its last 25 output lines (hash material redacted) with every failed chunk and failed keyspace probe; the server stores them for the diagnosis view. Older agents still work, but their failures show without detail.
 
 **GPU telemetry and fan control.** When `nvidia-smi` is on the worker's `PATH` the agent auto-detects NVIDIA GPUs at startup and streams each card's temperature, fan speed, utilization, P-state, clocks and power draw to the control plane; those rows appear in the TUI and web Devices panels named `{gpu-name}[{index}]` beside the host's CPU row. Collection is opt-out (`--no-gpu-metrics`). Fan control is opt-*in* (`--fan-control`, off by default) because it needs an X display and a Coolbits-permissive driver; without those it silently does nothing. On CPU-only hosts, or where the NVIDIA binaries are absent, both are harmless no-ops. Fan control is Linux-only; the Windows agent ignores `FJ_AGENT_FAN_CONTROL`.
 
@@ -660,7 +664,7 @@ Invalid input is flagged per token and disables **Submit to agents**. A **sensit
 
 **Ingest wordlists & rules** (`Ingest`). Queue many wordlists and rules and **Upload all** in one pass with per-file progress. Two gauges show the **Per-upload capacity** (the fixed 8 GiB per-request limit — files at or over it are flagged and skipped) and **Total upload storage** against `[hashcat].files_quota_bytes`, with the disk volume behind it.
 
-**Agents and Devices** (`ViewStats`). The Agents panel shows each agent with an OS icon (or a status dot) and its status — online, busy, away or error (§7) — with a **Delete** button on offline rows for `ManageAgents`. The Devices panel has one row per GPU and host CPU with temperature, utilisation, fan, P-state, clocks and hashrate; click the **Devices** heading to toggle between a flat list and one tab per host (remembered per browser). Both panels need `ViewStats`, which the admin role doesn't hold, so in 2.7.3 an admin doesn't see them: an admin deletes an agent with `DELETE /agents/{id}` (or a superadmin does it from the panel).
+**Agents and Devices** (`ViewStats`). The Agents panel shows each agent with an OS icon (or a status dot) and its status — online, busy, away or error (§7) — with a **Delete** button on offline rows for `ManageAgents`. The Devices panel has one row per GPU and host CPU with temperature, utilisation, fan, P-state, clocks and hashrate; click the **Devices** heading to toggle between a flat list and one tab per host (remembered per browser). Both panels need `ViewStats`, which the admin role doesn't hold, so an admin doesn't see them: an admin deletes an agent with `DELETE /agents/{id}` (or a superadmin does it from the panel).
 
 **Two admins editing the same settings.** The sitewide settings and the directory (AD/LDAP) connection config are each a single shared row, and several admins can have the panel open at once. Each `GET` returns a `version` (and `updated_by`, the last person to change it); the dashboard sends that version back when you save. If a colleague changed the settings after you opened the panel, your save is **refused** (HTTP 409) instead of overwriting theirs: the panel says who changed them and when, and offers **Reload**. Reloading replaces what you typed with the current values, so note your own edits first, then make them again and save. The same check guards the directory panel's **Enable**, so you can't switch on a connection config you haven't seen; **Disable** is never refused. API clients opt in by sending `version` in the `PUT` body (`?version=` on `POST /admin/directory/enable`); a request without it is applied unconditionally, as before. Refused directory saves and enables are audited with outcome `conflict`.
 
@@ -670,7 +674,7 @@ Invalid input is flagged per token and disables **Submit to agents**. A **sensit
 
 **Sitewide settings (runtime TLS).** Roles with `ManageSettings` (superadmin, admin) get a **[sitewide settings]** link. It opens a panel to paste a certificate (full chain) and private key and toggle **HTTPS on tcp/443**; the change applies live — `flamejobd` binds (or drops) a dedicated HTTPS listener on `[web].https_bind` (default `:443`) with no restart. This is purely additive: the dashboard on `[web].bind` (default 9443) is never affected, so you can't lock yourself out. The private key is stored **encrypted at rest** (§9) and is never returned to the browser; the panel shows only that a key is stored, the certificate's fingerprint, and whether the listener is up. The settings live in the singleton `site_settings` row behind `GET`/`PUT /admin/site-settings`. Binding 443 is privileged — the packaged systemd unit grants `CAP_NET_BIND_SERVICE`; if the bind fails the HTTP dashboard keeps serving and the panel reports "not listening". Choose a non-privileged `[web].https_bind` if you'd rather not grant the capability.
 
-**API reference.** The API is browseable at `GET /docs` (served on the API port): an interactive OpenAPI/RapiDoc view of every operation and schema, bound to `GET /openapi.json`. The dashboard links to it ("API docs"). In 2.7.3 the viewer script loads from a CDN, so the page needs outbound internet in the browser; the raw `GET /openapi.json` is always available offline.
+**API reference.** The API is browseable at `GET /docs` (served on the API port): an interactive OpenAPI/RapiDoc view of every operation and schema, bound to `GET /openapi.json`. The dashboard links to it ("API docs"). Since 2.7.4 the page is served entirely by flamejob and needs no internet access.
 
 ## 14. API keys
 
@@ -707,14 +711,14 @@ flamejob can sign users in against Active Directory or another LDAP directory an
 | User filter, **login attributes** | How a typed login name is matched. |
 | CA bundle, verify hostname, allow insecure TLS | Trust for the directory's certificate. Add your Enterprise CA here rather than disabling verification; `verify_hostname = false` still checks the chain. |
 | Default role | Optional role every directory user gets. Leave empty for default-deny. |
-| **On directory unreachable** | `fail_closed` (deny directory sign-ins). `cache_only` is accepted but in 2.7.3 behaves as `fail_closed`. |
-| **Cache TTL** · **JWT TTL** | Stored for future use; in 2.7.3 directory users' tokens use `[auth].token_ttl_hours`. |
+| **On directory unreachable** | `fail_closed` (deny directory sign-ins). `cache_only` is accepted but behaves as `fail_closed`. |
+| **Cache TTL** · **JWT TTL** | Stored for future use; directory users' tokens use `[auth].token_ttl_hours`. |
 
 **Save → test → enable.** **Save** stores the config (directory stays off). **Test connection** (`POST /admin/directory/test`, also available to admins read-only) runs the bind and search step by step and reports each one; **Test a login** checks a real user's credentials and shows their DN, SID, group SIDs and resulting roles without signing them in. **Enable** requires base DN, service bind DN and password and at least one server, and a passing connection test in the last 30 minutes (`?force=true` overrides that last check via the API). **Disable** turns directory sign-in off immediately; local accounts keep working.
 
 **Mapping groups to roles.** In the directory page's role map, add a group SID and the flamejob role it grants (`POST /admin/directory/role-map`). Roles are recomputed at every sign-in, so removing someone from a group takes effect at their next login — but tokens and API keys already issued keep the roles they resolve until then (an API key resolves roles from the database on each use; those roles were last set at the user's last sign-in).
 
-> **Account-takeover caveat (2.7.3).** In 2.7.3 a directory sign-in finds its account by the typed login name and overwrites any existing row with that name — including a **local** account such as `superadmin`, which then becomes a directory account with the directory's roles. It also clears an account's `disabled` flag. Until you run a release with the fix (it is on `main` after 2.7.3, see `CHANGELOG.md` *Unreleased*): make sure no local username (especially `superadmin` and other admin accounts) matches any directory user's sAMAccountName, UPN or mail; don't rely on `users.disabled` for directory accounts — remove them from the mapped groups instead; and after enabling the directory, check for taken-over rows with `SELECT username FROM users WHERE source = 'directory' AND password_hash IS NOT NULL;`.
+> **Accounts taken over before 2.7.4.** Up to 2.7.3 a directory sign-in could overwrite a **local** account with the same name, `superadmin` included, turning it into a directory account with the directory's roles. 2.7.4 finds directory accounts by `objectSid` and refuses (403, audited) a login name that belongs to a local account; it also keeps a disabled directory account disabled. Accounts already taken over keep their state. To find them: `SELECT username FROM users WHERE source = 'directory' AND password_hash IS NOT NULL;`. Review each one's roles, and clear its password hash if the local password should no longer work.
 
 Every directory sign-in, refusal and configuration change is audited (`directory.login`, `directory.enable`, …).
 
@@ -765,7 +769,7 @@ name              = "runpod-4090"       # for logs and audit
 provider          = "runpod"            # "runpod" or "nebius"
 agent_pool        = "cloud-4090"        # existing flamejob pool the instances join
 gpu               = "NVIDIA GeForce RTX 4090"   # provider GPU type id
-image             = "registry.example/flamejob-agent:2.7.3"
+image             = "registry.example/flamejob-agent:2.7.4"
 gpus_per_instance = 1
 min               = 0                   # warm floor
 max               = 4                   # hard ceiling
@@ -789,14 +793,18 @@ Notes:
 
 **Watching it.** The dashboard's **Cloud burst autoscaler** panel (`ManageCloud`) and `GET /cloud/status` show, per pool, the provider, owned instances (min to max), running instances, demand (needed vs free) and the last action and its time. Per-job bursts are set from **Speed up** or `POST /jobs/{id}/scale` (§17). The dashboard has no figure yet for money spent on a burst.
 
-## 19. Upgrading to 2.7.3
+## 19. Upgrading to 2.7.4
 
-1. **Back up** the database and `/etc/flamejob` (§10). Migrations are forward-only.
-2. **Upgrade the server** and restart. Migration `0017_job_error_detail` adds per-chunk failure columns and the archived-job error; it is additive.
-3. **Upgrade the agents** (Linux `.deb`, Windows MSI). Only 2.7.3 agents report why a chunk failed. Older agents keep working against a 2.7.3 server, and 2.7.3 agents work against an older server; the protocol changes are optional fields.
-4. **Expect older failures to show "cause not recorded."** Jobs that failed before the upgrade keep the bare error. Run them again to see the cause.
-5. **If you are coming from before 2.7.2:** look for jobs mis-marked `exhausted` without running (`exhausted` jobs with no chunk rows) and run them again; review accounts holding `superadmin` (an admin could create one before 2.7.2).
-6. **If you are coming from before 2.7.0:** jobs now spread across the whole eligible fleet by default. Set `"fanout": "single"` on jobs that must stay narrow.
-7. **Hardening checks** while you're there: `flamejob.toml` mode 640 (§4), a real `plaintext_key_file` (§9), no `pg_hba` `trust` for the `flamejob` role (§4), agents on `https://` with a verified certificate (§7), and the directory caveat in §15 if you use AD/LDAP.
+1. **Pick a time when no job is running.** Restarting the server starts running fleet jobs again from the beginning.
+2. **Back up** the database and `/etc/flamejob` (§10). Migrations are forward-only: once 2.7.4 has started, an older server refuses this database, so the backup is the only way back.
+3. **List the jobs that may not have been searched in full**, before anyone uses **Clear finished** (it deletes the evidence). On 2.7.0 to 2.7.3 that can be any `exhausted` fleet job. The query and what to compare it with are in the *Upgrade note* of 2.7.4 in `CHANGELOG.md`. Also list `exhausted` jobs that used `-S`, or `-O` with a mask or `-a 7`, on any earlier release.
+4. **Upgrade every agent** (Linux `.deb`, Windows MSI). 2.7.4 agents work with an older server. The reverse is limited: on an agent up to 2.7.3, a 2.7.4 server ends jobs that have custom arguments in `error`.
+5. **Upgrade the server** and restart it. Migration `0018_settings_version` adds a version number to the two settings rows; it is additive.
+6. **Restart the agents** and check in `GET /agents` that all are `online`. An agent exits when the server goes away, and neither systemd (`Restart=on-failure`) nor the Windows service starts it again after that clean exit.
+7. **Run the jobs from step 3 again.**
+8. **If you use AD/LDAP:** check for accounts taken over before the upgrade (§15).
+9. **If you are coming from before 2.7.2:** review accounts holding `superadmin` (an admin could create one before 2.7.2).
+10. **If you are coming from before 2.7.0:** jobs now spread across the whole eligible fleet by default. Set `"fanout": "single"` on jobs that must stay narrow.
+11. **Hardening checks** while you're there: `flamejob.toml` mode 640 (§4), a real `plaintext_key_file` (§9), no `pg_hba` `trust` for the `flamejob` role (§4), agents on `https://` with a verified certificate (§7).
 
 **Further reading.** `CHANGELOG.md` for every release; `docs/guides/tls.md` for TLS; `docs/guides/windows-agent.md` for the Windows worker; `SECURITY.md` for reporting vulnerabilities.
