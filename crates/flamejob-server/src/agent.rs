@@ -59,10 +59,29 @@ struct HubInner {
     /// Chunk tasks waiting for a free agent slot.
     queue: VecDeque<QueuedTask>,
     /// Outstanding keyspace probes.
-    ks_waiters: HashMap<Uuid, oneshot::Sender<Result<u64, String>>>,
+    ks_waiters: HashMap<Uuid, oneshot::Sender<Result<Keyspace, String>>>,
     /// Connected agents currently in an error condition (last frame was an
     /// `Error`); cleared when they re-report `Ready` or reconnect.
     errored: HashSet<Uuid>,
+}
+
+/// An agent's answer to a keyspace probe.
+#[derive(Debug, Clone, Copy)]
+struct Keyspace {
+    value: u64,
+    /// Measured with the job's flags and rules (agents after 2.7.3).
+    with_flags: bool,
+}
+
+/// The keyspace to use for a job, or why the agent's answer cannot be used. An
+/// older agent measures without the job's flags; trusting it would end the job
+/// with keyspace unsearched and no error.
+fn usable_keyspace(ks: Keyspace, extra_args: &[String]) -> Result<u64, String> {
+    if ks.with_flags || extra_args.is_empty() {
+        Ok(ks.value)
+    } else {
+        Err(KEYSPACE_AGENT_TOO_OLD.into())
+    }
 }
 
 /// A chunk waiting in the queue, with the optional agent it's pinned to.
@@ -304,7 +323,7 @@ impl AgentHub {
     async fn keyspace_probe(
         &self,
         task: AgentTask,
-    ) -> Option<oneshot::Receiver<Result<u64, String>>> {
+    ) -> Option<oneshot::Receiver<Result<Keyspace, String>>> {
         let mut g = self.inner.lock().await;
         let (&agent_id, _) = g.conns.iter().find(|(_, c)| c.slots > 0)?;
         let tx = g.conns.get(&agent_id)?.tx.clone();
@@ -322,11 +341,17 @@ impl AgentHub {
 
     /// `error` is the agent's reason when its probe failed (newer agents);
     /// older agents report a bare 0, which the scheduler treats as unknown.
-    async fn fulfill_keyspace(&self, req_id: Uuid, value: u64, error: Option<String>) {
+    async fn fulfill_keyspace(
+        &self,
+        req_id: Uuid,
+        value: u64,
+        with_flags: bool,
+        error: Option<String>,
+    ) {
         if let Some(tx) = self.inner.lock().await.ks_waiters.remove(&req_id) {
             let _ = tx.send(match error {
                 Some(e) => Err(e),
-                None => Ok(value),
+                None => Ok(Keyspace { value, with_flags }),
             });
         }
     }
@@ -438,6 +463,9 @@ impl RemoteRunner {
 pub const KEYSPACE_NO_AGENT_FREE: &str = "no agent is free to size the job";
 /// `Runner::keyspace` error: an agent took the probe but did not answer in time.
 pub const KEYSPACE_NO_ANSWER: &str = "the agent did not return a keyspace in time";
+/// `Runner::keyspace` error: the agent sizes jobs without their custom arguments.
+pub const KEYSPACE_AGENT_TOO_OLD: &str =
+    "this agent is too old to size a job that has custom arguments; upgrade fj-agent on every agent";
 
 #[async_trait]
 impl Runner for RemoteRunner {
@@ -450,7 +478,9 @@ impl Runner for RemoteRunner {
         // honestly (no answer).
         match self.hub.keyspace_probe(at).await {
             Some(rx) => match tokio::time::timeout(self.keyspace_timeout, rx).await {
-                Ok(Ok(Ok(v))) => Ok(v),
+                Ok(Ok(Ok(ks))) => {
+                    usable_keyspace(ks, &task.extra_args).map_err(flamejob_core::Error::Runner)
+                }
                 // The agent answered with a reason (hashcat's own message).
                 Ok(Ok(Err(e))) => Err(flamejob_core::Error::Runner(format!(
                     "the agent's keyspace probe failed: {}",
@@ -808,7 +838,13 @@ async fn handle_agent_msg(state: &AppState, agent_id: Uuid, agent_name: &str, ms
             req_id,
             value,
             error,
-        } => state.agents.fulfill_keyspace(req_id, value, error).await,
+            with_flags,
+        } => {
+            state
+                .agents
+                .fulfill_keyspace(req_id, value, with_flags, error)
+                .await
+        }
         AgentMsg::Progress {
             task_id,
             progress,
@@ -1007,6 +1043,39 @@ mod tests {
             extra_args: vec![],
         };
         assert!(hub.keyspace_probe(task).await.is_none());
+    }
+
+    #[test]
+    fn an_old_agents_keyspace_is_refused_only_for_jobs_with_flags() {
+        let old = Keyspace {
+            value: 100,
+            with_flags: false,
+        };
+        let new = Keyspace {
+            value: 100,
+            with_flags: true,
+        };
+        let flags = vec!["-O".to_string()];
+        assert_eq!(usable_keyspace(old, &[]), Ok(100));
+        assert_eq!(usable_keyspace(new, &[]), Ok(100));
+        assert_eq!(usable_keyspace(new, &flags), Ok(100));
+        assert_eq!(
+            usable_keyspace(old, &flags),
+            Err(KEYSPACE_AGENT_TOO_OLD.to_string())
+        );
+        // An agent up to 2.7.3 sends no `with_flags`: it must read as false.
+        let id = Uuid::new_v4();
+        let msg: AgentMsg = serde_json::from_value(serde_json::json!({
+            "type": "keyspace", "req_id": id, "value": 100
+        }))
+        .unwrap();
+        assert!(matches!(
+            msg,
+            AgentMsg::Keyspace {
+                with_flags: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

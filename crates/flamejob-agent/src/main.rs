@@ -557,6 +557,7 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
                             req_id,
                             value,
                             error,
+                            with_flags: true,
                         })
                         .await
                         .ok();

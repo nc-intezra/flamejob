@@ -137,6 +137,11 @@ pub enum AgentMsg {
         value: u64,
         #[serde(default)]
         error: Option<String>,
+        /// The keyspace was measured with the task's `extra_args` and rules.
+        /// Agents up to 2.7.3 leave them out and omit this field, so their answer
+        /// is wrong for jobs whose flags change the keyspace (e.g. `-O`).
+        #[serde(default)]
+        with_flags: bool,
     },
     /// Live progress for a running task.
     Progress {

@@ -68,6 +68,29 @@ impl LocalRunner {
     }
 }
 
+/// Build the `hashcat --keyspace` argument vector for a task. Pure.
+///
+/// It carries the rules and every extra flag the run will get: `-O`, `-S`, `-t`
+/// and custom charsets change the keyspace, and so do rules under `-S`. A size
+/// measured without them makes the job stop early or run past the end.
+pub fn build_keyspace_args(task: &RunnerTask) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--keyspace".into(),
+        "-m".into(),
+        task.hash_type.to_string(),
+        "-a".into(),
+        task.attack_mode.to_string(),
+        task.primary.clone(),
+    ];
+    args.extend(task.secondary.iter().cloned());
+    for r in &task.rules {
+        args.push("-r".into());
+        args.push(r.clone());
+    }
+    args.extend(task.extra_args.iter().cloned());
+    args
+}
+
 /// Build the hashcat argument vector for a task. Pure and unit-testable.
 pub fn build_args(task: &RunnerTask, paths: &RunnerPaths, session: &str) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -243,19 +266,8 @@ fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
 #[async_trait]
 impl Runner for LocalRunner {
     async fn keyspace(&self, task: &RunnerTask) -> Result<u64> {
-        let mut kargs: Vec<String> = vec![
-            "--keyspace".into(),
-            "-m".into(),
-            task.hash_type.to_string(),
-            "-a".into(),
-            task.attack_mode.to_string(),
-            task.primary.clone(),
-        ];
-        if let Some(sec) = &task.secondary {
-            kargs.push(sec.clone());
-        }
         let output = Command::new(&self.hashcat_bin)
-            .args(&kargs)
+            .args(build_keyspace_args(task))
             .output()
             .await
             .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
@@ -429,6 +441,73 @@ mod tests {
         assert!(args.contains(&"--status-json".to_string()));
         assert!(args.contains(&"-m".to_string()));
         assert!(args.iter().any(|a| a == "/tmp/best64.rule"));
+    }
+
+    #[test]
+    fn keyspace_is_measured_with_the_flags_and_rules_of_the_run() {
+        let task = RunnerTask {
+            task_id: uuid::Uuid::nil(),
+            hash_type: 1000,
+            attack_mode: 0,
+            hash_file: "/tmp/hashes".into(),
+            primary: "/tmp/words.txt".into(),
+            secondary: None,
+            rules: vec!["/tmp/a.rule".into(), "/tmp/b.rule".into()],
+            keyspace_offset: 0,
+            keyspace_len: 0,
+            extra_args: vec!["-O".into(), "-S".into(), "-t".into(), "10".into()],
+            pinned_agent_id: None,
+            allowed_agents: None,
+        };
+        let k = build_keyspace_args(&task);
+        assert_eq!(k[0], "--keyspace");
+        // hashcat takes no hash file with --keyspace.
+        assert!(!k.iter().any(|a| a == "/tmp/hashes"));
+        let paths = RunnerPaths {
+            potfile: "/v/pot".into(),
+            outfile: "/v/out".into(),
+            restore: "/v/restore".into(),
+        };
+        let run = build_args(&task, &paths, "sess");
+        // Everything after `--keyspace` is also in the run, in the same order.
+        let mut it = run.iter();
+        for a in &k[1..] {
+            assert!(it.any(|r| r == a), "{a} missing from the run: {run:?}");
+        }
+        for a in ["/tmp/a.rule", "/tmp/b.rule", "-O", "-S", "-t", "10"] {
+            assert!(k.iter().any(|x| x == a), "{a} missing from {k:?}");
+        }
+    }
+
+    #[test]
+    fn keyspace_of_a_two_input_attack_keeps_both_inputs() {
+        let task = RunnerTask {
+            task_id: uuid::Uuid::nil(),
+            hash_type: 0,
+            attack_mode: 7,
+            hash_file: "/tmp/hashes".into(),
+            primary: "?d?d".into(),
+            secondary: Some("/tmp/words.txt".into()),
+            rules: vec![],
+            keyspace_offset: 0,
+            keyspace_len: 0,
+            extra_args: vec!["-O".into()],
+            pinned_agent_id: None,
+            allowed_agents: None,
+        };
+        assert_eq!(
+            build_keyspace_args(&task),
+            [
+                "--keyspace",
+                "-m",
+                "0",
+                "-a",
+                "7",
+                "?d?d",
+                "/tmp/words.txt",
+                "-O"
+            ]
+        );
     }
 
     #[test]
