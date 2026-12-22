@@ -151,6 +151,7 @@ const RULES: &[Rule] = &[
         code: "skip_limit",
         needles: &[
             "use of --skip/--limit is not supported",
+            "use of --keyspace is not supported",
             "--skip/--limit",
             "invalid --skip",
             "invalid --limit",
@@ -438,6 +439,14 @@ mod tests {
 
     #[test]
     fn skip_limit_beats_generic_args() {
+        // The same limit, met when the job is sized instead of when it runs.
+        assert_eq!(
+            codes(
+                "could not size the job: the agent's keyspace probe failed: \
+                 Use of --keyspace is not supported with --increment or mask files."
+            )[0],
+            "skip_limit"
+        );
         let c = codes("Use of --skip/--limit is not supported with --increment or mask files.");
         assert_eq!(c[0], "skip_limit");
     }

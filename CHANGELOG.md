@@ -86,6 +86,15 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   of sAMAccountName, or different letter case) used to fail with a 500 on the
   `external_sid` unique constraint. It now signs in to the account created at
   their first login, and the token carries that account's stored name.
+- **Jobs with custom arguments are now sized with those arguments.** The keyspace
+  was measured without them, but `-O`, `-S`, `-t` and custom charsets change it,
+  and so do rules under `-S`. With `-O` (many masks, and `-a 7`) or `-S` the job
+  searched only the first part of its keyspace and ended `exhausted` with no
+  error: about 1% for an 8-character NTLM `?a` mask with `-O`. A mask using `?1`
+  to `?4` with its charset in the custom arguments could not be sized at all.
+  `-O` with a wordlist (`-a 0`) was not affected.
+- `--increment`, which hashcat cannot split into chunks, is now refused when the
+  job is sized instead of after three failed runs.
 
 ### Upgrade note
 - Fleet jobs that ended `exhausted` on 2.7.0 to 2.7.3 may not have been searched
@@ -99,6 +108,13 @@ Two admins can no longer silently overwrite each other's settings. **Migration
   `SELECT username FROM users WHERE source = 'directory' AND password_hash IS NOT NULL;`
   A row listed there was local before a directory login took it over; review
   its roles, and its password hash if the local password should no longer work.
+- **Upgrade every agent with the server.** Agents measure the keyspace, and those
+  up to 2.7.3 still leave custom arguments out. The server refuses their answer
+  for such jobs, which then end in `error` and ask for an agent upgrade. Jobs
+  without custom arguments keep working with older agents.
+- Run jobs that used `-S`, and brute-force, mask and `-a 7` jobs that used `-O`,
+  again if they ended `exhausted` on an earlier release: they may not have been
+  searched in full.
 
 ## [2.7.3] - 2026-12-14
 
