@@ -9,7 +9,7 @@ project workspace.
 
 ## Status
 
-**2.7.2** — current release. The single-box core (scheduler, keyspace chunking,
+**2.7.4** — current release. The single-box core (scheduler, keyspace chunking,
 ingest/SSE, RBAC), the TUI/web dashboards + GPU/host telemetry, and distributed
 agents (enrollment, WebSocket task protocol, remote runner) are all in place,
 plus the multi-tenant, presentation, and cloud work layered on since then, and

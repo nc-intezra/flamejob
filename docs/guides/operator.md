@@ -4,7 +4,7 @@
 
 This guide is for **operators** — the people who load hashes, submit cracking jobs, and watch them run. As an operator you can do everything involved in getting work through flamejob: create hashlists and import hashes, upload wordlists / rules / masks, submit, control and re-run jobs, read recovered plaintext, and watch job and device stats. You cannot manage user accounts, agents, scheduling overrides or cloud machines — those are admin tasks (see the **Administrator Guide**), and strictly read-only users have their own **Viewer Guide**.
 
-This guide documents flamejob **2.7.3**. You'll mostly work in the **browser dashboard** (ask your admin for its URL), with the `fj` command-line client and the `flamejob-tui` terminal dashboard for scripting and quick checks. All three talk to a `flamejobd` control plane an admin has already deployed.
+This guide documents flamejob **2.7.4**. You'll mostly work in the **browser dashboard** (ask your admin for its URL), with the `fj` command-line client and the `flamejob-tui` terminal dashboard for scripting and quick checks. All three talk to a `flamejobd` control plane an admin has already deployed.
 
 What's new for operators since the 1.x guides:
 
@@ -103,7 +103,7 @@ Open **Submit a job**:
 2. Give the job a **Job name**, and tick **sensitive** if the hashes must stay off cloud machines (§4).
 3. Choose how to compose the attack:
    - **Structured** — pick the **Attack** and fill in what it needs from dropdowns: dictionary (wordlist, optional **Rule**), combinator (wordlist + **Second wordlist**), mask (**Mask**), wordlist + mask, or mask + wordlist.
-   - **Semi-custom** — the same dropdowns plus **Extra tuning flags** (for example `-O` or `--increment`). Flags are checked as you type; anything not allowed is marked with the reason.
+   - **Semi-custom** — the same dropdowns plus **Extra tuning flags** (for example `-O`). Flags are checked as you type; anything not allowed is marked with the reason.
    - **Full custom** — type the whole hashcat command in **Full hashcat command**, e.g. `-m 1000 -a 0 rockyou.txt -r best64.rule`. The server reads the attack mode, checks `-m` against the hash file, and matches wordlist and rule **names** to your uploaded files. If two files share a name, use `@wordlist:<id>` or `@rule:<id>` instead. The derived settings are shown read-only.
 4. Click **Submit to agents**. The dashboard creates the hashlist, imports the hashes and queues the job in one step.
 
@@ -267,7 +267,8 @@ Re-run, history, sensitivity, diagnosis, custom arguments and combinator attacks
 - **Auth errors after a while** — your token expired (default 1 hour). Run `fj login` again, or use an API key for scripts.
 - **A job sits in `queued`** — it starts when an agent it may use has a free slot. Other jobs may be using every agent, your pools may have no connected agents, or — for a sensitive hashlist — the only free agents may be cloud machines. Check with your admin if it never starts.
 - **A job ends in `error`** — open its diagnosis (§8).
-- **A job ends `exhausted` almost at once without searching** — tell your admin; this was a known scheduler fault before 2.7.2 and can still happen when the job's pool has no connected agent. Run it again once agents are available.
+- **A job ended `exhausted` sooner than it should have** — up to 2.7.3 a job could end before its whole keyspace was searched. Run it again on 2.7.4.
+- **A job stays `running` but nothing happens** — no agent it may use is connected. It starts when one is; ask your admin.
 - **No cracked results yet** — cracking may simply not have reached them. Watch progress in the dashboard or with `fj job watch <id>`; the `cracked / total` column in `fj hashlist ls` shows how far along the list is.
 - **A job errors with a file problem** — agents fetch wordlists and rules from the control plane on demand. Confirm the file still exists (`fj file ls`) and that the agents can reach the control plane; a deleted or unreachable file is the usual cause.
 
