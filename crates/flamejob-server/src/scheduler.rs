@@ -1679,9 +1679,13 @@ impl Scheduler {
 
         if last == TaskState::Done {
             let _ = self.set_task(task_id, "done").await;
-            // `running` rows count as open too: a freshly drawn chunk is committed
-            // before it is registered in-flight. On a DB error assume work is left;
-            // the backstop finalizes the job on a later tick.
+            // The order of these checks matters, because the tick loop may be drawing
+            // the last chunk right now. Ask first whether the whole keyspace was
+            // handed out: once it was, no new chunk can appear, so the count that
+            // follows cannot miss one. `running` rows count as open too, since a
+            // drawn chunk is committed before it is registered in-flight. On a DB
+            // error assume work is left; the backstop finalizes on a later tick.
+            let drawn = self.keyspace_drawn(job_id).await == Some(true);
             let open: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM tasks WHERE job_id = $1 AND state IN ('pending','running')",
             )
@@ -1690,7 +1694,7 @@ impl Scheduler {
             .await
             .unwrap_or(1);
             let others = self.inflight_count_for(job_id).await;
-            if open == 0 && others == 0 && self.keyspace_drawn(job_id).await == Some(true) {
+            if drawn && open == 0 && others == 0 {
                 // Last chunk of the job done: finalize the whole job.
                 let (total, cracked) = self.counts(job_id).await;
                 let st = if total > 0 && cracked >= total {
@@ -1844,6 +1848,8 @@ impl Scheduler {
     /// and nothing in flight (a backstop for finalize_chunk, e.g. after restart).
     /// Having no open chunk is not enough: keyspace that was never handed out must
     /// not be reported as searched (see [`backstop_action`]).
+    /// Runs on the tick loop, which is also the only place that draws chunks, so none
+    /// can appear between the checks.
     async fn finalize_completed_jobs(&self) {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT j.id FROM jobs j WHERE j.state = 'running' \
