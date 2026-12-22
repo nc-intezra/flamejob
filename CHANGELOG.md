@@ -51,6 +51,13 @@ the dashboard (#87), and `/docs` works without internet access (#81).
 - Enabling the directory now applies only to the config that was validated in
   the same request (it used to validate, then enable whatever was stored by
   then).
+- **The agent Delete button works.** It did nothing when clicked, for any agent:
+  the quotes around the agent's name broke the button's script.
+  `DELETE /agents/{id}` was not affected.
+- **Deleting an agent from before 2.4.0 also removes its GPUs.** Devices last
+  reported before migration 0013 were not linked to their agent and stayed in the
+  Devices panel. They are now matched by name, unless an agent that is still
+  enrolled could own them.
 
 ### Compatibility
 - `version` is optional. A `PUT` or enable without it is applied as before (the
