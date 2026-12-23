@@ -294,6 +294,37 @@ pub struct TaskView {
     pub eta: Option<DateTime<Utc>>,
 }
 
+/// A hash type hashcat knows (`GET /hash-types`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HashTypeView {
+    /// hashcat's `-m` number.
+    pub mode: i32,
+    /// hashcat's name for it.
+    pub name: String,
+    /// One of the types people use most.
+    pub common: bool,
+}
+
+/// Sample lines to identify (`POST /hash-types/detect`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HashDetectRequest {
+    /// Whole lines from a hash file. Only the first 50 non-blank ones are read.
+    pub lines: Vec<String>,
+}
+
+/// What the sample lines could be. Nothing is stored.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HashDetectResponse {
+    /// Types that every line fits, likeliest first. Empty when none does.
+    pub candidates: Vec<HashTypeView>,
+    /// The type to preselect, when one stands out. Null means a person has to
+    /// choose: for example, MD5 and NTLM hashes look the same.
+    pub suggested: Option<i32>,
+    /// Set when the lines don't share a type: the first line (counting from 1,
+    /// skipping blank ones) that doesn't fit the lines before it.
+    pub mixed_at: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HashlistCreate {
     pub name: String,

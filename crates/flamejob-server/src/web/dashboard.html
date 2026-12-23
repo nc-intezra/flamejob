@@ -371,6 +371,16 @@
   #detailTabs button,#detailCtl button{white-space:nowrap}
   /* Hash type being cracked: long hashcat names are cut, full text on hover. */
   .hashtype{display:inline-block;max-width:20ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+  /* Hash type picker */
+  .ht-list{display:none;position:fixed;z-index:60;width:min(460px,calc(100vw - 16px));overflow:auto;background:var(--panel);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.35);font-size:13px;color:var(--ink)}
+  .ht-h{padding:8px 10px 4px;font-size:11px;color:var(--dim)}
+  .ht-o{display:flex;gap:10px;justify-content:space-between;padding:6px 10px;cursor:pointer}
+  .ht-o .n{min-width:0;overflow-wrap:anywhere}
+  .ht-o .m{font-family:var(--mono);font-size:12px;color:var(--dim)}
+  .ht-o:hover,.ht-o.on{background:var(--accent-wash)}
+  .ht-fits{flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px;font-size:12px}
+  .ht-fits .chip{border:1px solid var(--border);background:transparent;color:var(--ink);cursor:pointer;max-width:26ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ht-fits .chip:hover{border-color:var(--accent)}
   .rule-row{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px}
   .rule-row .nm{flex:1;min-width:0;overflow-wrap:anywhere;font-family:var(--mono);font-size:12px}
   /* A job name that opens the pin menu on click (manage_agents only). */
@@ -1736,19 +1746,12 @@ function renderAdmin(){
 }
 
 // ---- submit a job (drop a hash file, pick a hash-mode + attack) ----
-const HASH_MODES = [
-  [0,"MD5"],[100,"SHA1"],[1400,"SHA2-256"],[1700,"SHA2-512"],[1000,"NTLM"],[900,"MD4"],
-  [500,"md5crypt $1$"],[1800,"sha512crypt $6$"],[3200,"bcrypt $2*$"],[400,"phpass"],
-  [5600,"NetNTLMv2"],[1100,"DCC (MS Cache)"],[2100,"DCC2 (MS Cache 2)"],
-  [13100,"Kerberos TGS-REP"],[18200,"Kerberos AS-REP"],[22000,"WPA-PBKDF2 (PMKID/EAPOL)"],
-];
 let SUBMIT_FILE = {name:null, text:null};
 let ARG_TIMER=null, ARG_OK=true, ARG_LAST=null;
 function renderSubmit(){
   const b=document.getElementById("submitBody");
   if(b.dataset.built) return; // build once; avoid clobbering a partly-filled form each tick
   b.dataset.built="1";
-  const modeOpts = HASH_MODES.map(([m,n])=>`<option value="${m}">${m} — ${n}</option>`).join("")+`<option value="other">Other…</option>`;
   b.innerHTML = `
     <style>
       .argmode,.am-hint,.argcheck{grid-column:1 / -1}
@@ -1780,8 +1783,10 @@ function renderSubmit(){
           </div>
           <div class="am-hint" id="argHint"></div>
           <div class="fld wide"><label>Job name</label><input id="jobName" placeholder="(auto from filename)"></div>
-          <div class="fld"><label>Hash mode (-m)</label><select id="hashMode">${modeOpts}</select></div>
-          <div class="fld" id="modeOtherFld" style="display:none"><label>Custom -m</label><input id="hashModeOther" type="number" min="0" placeholder="e.g. 22100"></div>
+          <div class="fld wide"><label for="hashType">Hash type (-m)</label>
+            <input id="hashType" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="hashTypeList" autocomplete="off" spellcheck="false" placeholder="Search by name or number, e.g. ntlm or 1000">
+            <div id="hashTypeList" class="ht-list" role="listbox" aria-label="Hash types"></div>
+            <div id="hashFits" class="ht-fits" style="display:none"></div></div>
           <div class="fld" id="attackFld"><label>Attack</label><select id="attack"><option value="mask">Mask / brute-force (-a 3)</option><option value="wordlist">Wordlist (-a 0)</option><option value="combinator">Two wordlists joined (-a 1)</option><option value="hybrid_wm">Wordlist, then mask (-a 6)</option><option value="hybrid_mw">Mask, then wordlist (-a 7)</option></select></div>
           <div class="fld wide" id="maskFld"><label>Mask</label><input id="mask" value="?a?a?a?a?a?a" placeholder="?a?a?a?a"></div>
           <div class="fld" id="wordlistFld" style="display:none"><label>Wordlist</label><select id="wordlist"></select></div>
@@ -1802,7 +1807,7 @@ function renderSubmit(){
   drop.ondragleave=()=>drop.classList.remove("hover");
   drop.ondrop=e=>{e.preventDefault();drop.classList.remove("hover");if(e.dataTransfer.files[0])takeFile(e.dataTransfer.files[0]);};
   file.onchange=()=>{ if(file.files[0]) takeFile(file.files[0]); };
-  document.getElementById("hashMode").onchange=e=>{ document.getElementById("modeOtherFld").style.display = e.target.value==="other"?"flex":"none"; };
+  initHashType();
   document.getElementById("attack").onchange=()=>{ showAttackFields(curArgMode()==="full_custom");
     if(curArgMode()!=="full_custom") runArgValidate(); };
   document.getElementById("submitJobBtn").onclick=submitJob;
@@ -1871,50 +1876,116 @@ function renderArgCheck(r,mode){
   } else d.textContent="";
 }
 function setSubmitEnabled(){ const b=document.getElementById("submitJobBtn"); if(b) b.disabled=!ARG_OK; }
-// Guess the hashcat mode from a sample hash line, so a dropped file pre-selects
-// a mode instead of failing later with a generic error.
-function detectHashMode(line){
-  const s=(line||"").trim();
-  if(!s) return null;
-  const pref=[
-    [/^\$2[aby]?\$/,3200,"bcrypt"],
-    [/^\$6\$/,1800,"sha512crypt"],
-    [/^\$5\$/,7400,"sha256crypt"],
-    [/^\$1\$/,500,"md5crypt"],
-    [/^\$apr1\$/,1600,"Apache apr1"],
-    [/^\$P\$|^\$H\$/,400,"phpass"],
-    [/^\$krb5tgs\$/,13100,"Kerberos TGS-REP"],
-    [/^\$krb5asrep\$/,18200,"Kerberos AS-REP"],
-    [/^\{SSHA\}/,111,"SSHA"],
-  ];
-  for(const [re,m,lbl] of pref) if(re.test(s)) return {mode:m,label:lbl};
-  if(/^[^:\s]+::[^:]*:[0-9a-f]+:[0-9a-f]{32}:[0-9a-f]+/i.test(s)) return {mode:5600,label:"NetNTLMv2"};
-  if(/^[0-9a-f]{32}:[0-9a-f]{32}$/i.test(s)) return {mode:1000,label:"NTLM (pwdump)"};
-  if(/^[0-9a-f]+$/i.test(s)){
-    const L=s.length;
-    if(L===32) return {mode:0,label:"32-hex → MD5 (NTLM is -m 1000)"};
-    if(L===40) return {mode:100,label:"SHA1"};
-    if(L===64) return {mode:1400,label:"SHA2-256"};
-    if(L===128) return {mode:1700,label:"SHA2-512"};
-  }
-  return null;
+// ---- hash type: a searchable list of every type hashcat has, plus what the
+// server says the dropped file could be ----
+let HASH_TYPES=[];            // [{mode,name,common}], common ones first
+let HT={sel:null, fits:[], text:"", at:-1, shown:[]};  // chosen type, types that fit the file, list state
+async function loadHashTypes(){ if(HASH_TYPES.length) return; try{ HASH_TYPES=await api("/hash-types"); }catch(e){ /* a number can still be typed */ } }
+function htLabel(t){ return t.name ? `${t.name} (-m ${t.mode})` : `-m ${t.mode}`; }
+function setHashType(t){
+  HT.sel=t; document.getElementById("hashType").value = t ? htLabel(t) : "";
+  drawHashFits(); }
+// The types that match what was typed. A number matches the start of the mode,
+// and an exact mode always comes first, even one that isn't in the list.
+function searchHashTypes(q){
+  q=q.trim().toLowerCase().replace(/^-m\s*/,"");
+  if(!q){ const fit=new Set(HT.fits.map(t=>t.mode));
+    return [["Fits your file",HT.fits],["Common",HASH_TYPES.filter(t=>t.common&&!fit.has(t.mode))],["All types",HASH_TYPES.filter(t=>!t.common&&!fit.has(t.mode)).sort((a,b)=>a.mode-b.mode)]]; }
+  const squash=x=>x.toLowerCase().replace(/[^a-z0-9]/g,"");
+  const words=q.split(/\s+/).map(squash).filter(Boolean), num=/^\d+$/.test(q);
+  const hits=HASH_TYPES.filter(t=>{ const n=squash(t.name); return (num&&String(t.mode).startsWith(q)) || (words.length&&words.every(w=>n.includes(w))); });
+  const rank=t=>num&&String(t.mode)===q?0:num&&String(t.mode).startsWith(q)?1:2;
+  hits.sort((a,b)=>rank(a)-rank(b));   // stable: common ones stay ahead
+  const own=num&&+q<=2147483647&&!HASH_TYPES.some(t=>t.mode===+q) ? [{mode:+q,name:"",own:true}] : [];
+  return [["",own.concat(hits)]];
 }
-// Apply a detected mode to the hash-mode control (selects it, or sets "Other").
-function applyDetectedMode(det){
-  if(!det) return;
-  const sel=document.getElementById("hashMode");
-  if([...sel.options].some(o=>o.value===String(det.mode))){ sel.value=String(det.mode); document.getElementById("modeOtherFld").style.display="none"; }
-  else { sel.value="other"; document.getElementById("modeOtherFld").style.display="flex"; document.getElementById("hashModeOther").value=det.mode; }
+function drawHashList(){
+  const box=document.getElementById("hashTypeList"), inp=document.getElementById("hashType");
+  HT.shown=[]; let h="";
+  for(const [title,ts] of searchHashTypes(HT.text)){
+    if(!ts.length) continue;
+    if(title) h+=`<div class="ht-h">${title}</div>`;
+    for(const t of ts){ const i=HT.shown.push(t)-1;
+      h+=`<div class="ht-o${i===HT.at?" on":""}" id="ht-${i}" role="option" aria-selected="${i===HT.at}" data-i="${i}"><span class="n">${t.own?"Use this number (no name for it here)":esc(t.name)}</span><span class="m">${t.mode}</span></div>`; }
+  }
+  box.innerHTML = h || `<div class="ht-h">${HASH_TYPES.length?"No type matches. A hashcat -m number works too.":"The list could not be loaded. Type a hashcat -m number."}</div>`;
+  const r=inp.getBoundingClientRect(), below=innerHeight-r.bottom-12, up=below<200&&r.top>below;
+  box.style.display="block"; box.style.left=Math.max(8,Math.min(r.left,innerWidth-box.offsetWidth-8))+"px";
+  box.style.maxHeight=Math.min(320,Math.max(120,up?r.top-12:below))+"px";
+  box.style.top=up?"auto":(r.bottom+4)+"px"; box.style.bottom=up?(innerHeight-r.top+4)+"px":"auto";
+  inp.setAttribute("aria-expanded","true");
+  if(HT.at>=0) inp.setAttribute("aria-activedescendant","ht-"+HT.at); else inp.removeAttribute("aria-activedescendant");
+  const on=box.querySelector(".on"); if(on) on.scrollIntoView({block:"nearest"});
+}
+function closeHashList(){
+  const box=document.getElementById("hashTypeList"), inp=document.getElementById("hashType"); if(!box) return;
+  box.style.display="none"; inp.setAttribute("aria-expanded","false"); inp.removeAttribute("aria-activedescendant"); HT.text=""; HT.at=-1; }
+function initHashType(){
+  const inp=document.getElementById("hashType"), box=document.getElementById("hashTypeList");
+  document.body.appendChild(box);   // outside the panel, which would clip it
+  const open=async()=>{ if(!HASH_TYPES.length) await loadHashTypes(); if(document.activeElement===inp) drawHashList(); };
+  const pick=t=>{ closeHashList(); setHashType(t); };
+  inp.onfocus=()=>{ inp.select(); open(); };
+  inp.onclick=()=>{ if(box.style.display!=="block") open(); };
+  inp.oninput=()=>{ HT.text=inp.value; HT.at=inp.value.trim()?0:-1; drawHashList(); };
+  inp.onkeydown=e=>{
+    const isOpen=box.style.display==="block";
+    if(e.key==="ArrowDown"||e.key==="ArrowUp"){ e.preventDefault(); if(isOpen&&HT.shown.length){ const n=HT.shown.length, d=e.key==="ArrowDown"?1:-1; HT.at = HT.at<0 ? (d>0?0:n-1) : (HT.at+d+n)%n; } drawHashList(); }
+    else if(e.key==="Enter"){ if(isOpen){ e.preventDefault(); if(HT.shown[HT.at]) pick(HT.shown[HT.at]); } }
+    else if(e.key==="Escape"&&isOpen){ e.stopPropagation(); closeHashList(); setHashType(HT.sel); } };
+  // Leaving the field: an emptied field clears the choice; half-typed text is dropped.
+  inp.onblur=()=>{ const cleared=!inp.value.trim(); closeHashList(); setHashType(cleared?null:HT.sel); };
+  box.onmousedown=e=>{ e.preventDefault(); const o=e.target.closest("[data-i]"); if(o) pick(HT.shown[+o.dataset.i]); };
+  addEventListener("scroll",e=>{ if(box.style.display==="block"&&!box.contains(e.target)) drawHashList(); },true);
+  addEventListener("resize",()=>{ if(box.style.display==="block") drawHashList(); });
+  loadHashTypes();
+}
+// Under the drop zone: the types the file could be, to choose with one click.
+function drawHashFits(){
+  const el=document.getElementById("hashFits"); if(!el) return;
+  if(HT.fits.length<2){ el.style.display="none"; el.innerHTML=""; return; }
+  const few=HT.fits.slice(0,6), more=HT.fits.length-few.length;
+  el.style.display="flex";
+  el.innerHTML=`<span class="dim">${HT.sel&&HT.fits.some(t=>t.mode===HT.sel.mode)?"Also fits:":"Could be:"}</span>`+
+    few.filter(t=>!HT.sel||t.mode!==HT.sel.mode).map(t=>`<button type="button" class="chip" data-m="${t.mode}" title="${esc(htLabel(t))}">${esc(t.name)} <span class="dim">${t.mode}</span></button>`).join("")+
+    (more>0?`<button type="button" class="chip" data-more="1">${more} more…</button>`:"");
+  [...el.querySelectorAll("[data-m]")].forEach(b=>b.onclick=()=>setHashType(HT.fits.find(t=>t.mode===+b.dataset.m)));
+  const m=el.querySelector("[data-more]"); if(m) m.onclick=()=>document.getElementById("hashType").focus();
+}
+// Up to 50 whole lines, capped in size: a cut line would not be recognized.
+function sampleLines(lines){
+  const out=[]; let size=0;
+  for(const l of lines.slice(0,50)){ size+=l.length; if(size>1e6) break; out.push(l); }
+  return out;
+}
+async function detectFile(file,lines){
+  const sample=sampleLines(lines); let note, r=null;
+  if(!lines.length) note="the file is empty";
+  else if(!sample.length) note="the first line is too long to check, so choose the hash type below";
+  else try{ r=await api("/hash-types/detect",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({lines:sample})}); }
+    catch(e){ note="could not check the hash type, so choose it below"; }
+  if(SUBMIT_FILE!==file) return;      // another file was chosen meanwhile
+  HT.fits=(r&&r.candidates)||[];
+  const sug=r&&r.suggested!=null ? HT.fits.find(t=>t.mode===r.suggested) : null;
+  // Keep a type chosen by hand if the file can be that type.
+  const keep=HT.sel&&HT.fits.some(t=>t.mode===HT.sel.mode) ? HT.sel : null;
+  setHashType(keep||sug||null);
+  if(r){
+    if(r.mixed_at) note=`line ${r.mixed_at} is not the same type as the lines before it. A job cracks one type, so split the file`;
+    else if(!HT.fits.length) note="no known hash format. If lines start with user names, remove them, or choose the type below";
+    else if(HT.fits.length===1) note=`detected ${htLabel(HT.fits[0])}`;
+    else if(sug) note=`probably ${htLabel(sug)}`;
+    else note=`${HT.fits.length} hash types look like this, so choose one below`;
+  }
+  const d=document.querySelector("#drop .det"); if(d) d.textContent=`${lines.length} line${lines.length===1?"":"s"} · ${note}`;
 }
 function takeFile(f){
   const r=new FileReader();
-  r.onload=()=>{ SUBMIT_FILE={name:f.name, text:r.result};
+  r.onload=()=>{ const file=SUBMIT_FILE={name:f.name, text:r.result};
     const lines=r.result.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
-    const det=detectHashMode(lines[0]);
-    applyDetectedMode(det);
     const d=document.getElementById("drop"); d.classList.add("has");
-    const note = det ? `detected: -m ${det.mode} (${det.label})` : "couldn't autodetect — pick a hash-mode";
-    d.innerHTML = `${esc(f.name)}<span class="det">${lines.length} lines · ${note}</span>`;
+    d.innerHTML = `${esc(f.name)}<span class="det">${lines.length} lines · checking the hash type…</span>`;
+    detectFile(file,lines);
   };
   r.readAsText(f);
 }
@@ -2206,9 +2277,7 @@ function fmtBytesBin(n){ n=+n||0;
 async function submitJob(){
   const out=document.getElementById("submitOut"); out.style.color="var(--bad)";
   if(!SUBMIT_FILE.text){ out.textContent="Choose a hash file first."; return; }
-  let mode=document.getElementById("hashMode").value;
-  if(mode==="other") mode=document.getElementById("hashModeOther").value;
-  mode=parseInt(mode,10); if(Number.isNaN(mode)){ out.textContent="Pick a hash mode."; return; }
+  let mode=HT.sel ? HT.sel.mode : null;
   const name=document.getElementById("jobName").value.trim() || SUBMIT_FILE.name || "web-job";
   const amode=curArgMode();
   let attack_mode, config;
@@ -2247,6 +2316,7 @@ async function submitJob(){
       config.arg_mode="semi_custom"; config.custom_raw=document.getElementById("customArgs").value;
     }
   }
+  if(mode==null){ out.textContent="Choose the hash type."; document.getElementById("hashType").focus(); return; }
   const btn=document.getElementById("submitJobBtn"); btn.disabled=true; btn.textContent="Submitting…";
   out.title="";
   let step="create";
@@ -2257,7 +2327,7 @@ async function submitJob(){
     step="queue";
     const job=await api("/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name,hashlist_id:hl.id,attack_mode,config})});
     out.style.color="var(--good)"; out.textContent="Submitted job "+(job.name||job.id)+" to the queue.";
-    SUBMIT_FILE={name:null,text:null};
+    SUBMIT_FILE={name:null,text:null}; HT.fits=[]; drawHashFits();
     const d=document.getElementById("drop"); d.classList.remove("has"); d.textContent="Drop a hash file here, or click to choose";
     tick();
   }catch(err){

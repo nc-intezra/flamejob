@@ -1,8 +1,14 @@
 //! Names for hashcat's numeric hash types (`-m`).
 //!
-//! The table is hashcat's own list (`hashcat --help`, v6.2.6), sorted by mode so
+//! The table is hashcat's own list (`hashcat --help`, v6.2.6;
+//! regenerate with `tools/hash-types/generate.py`), sorted by mode so
 //! it can be binary-searched. It is for display only: a mode missing here (one
 //! added by a newer hashcat, or a plugin) still runs, and shows as its number.
+
+/// Every named hash type as `(mode, name)`, in mode order.
+pub fn hash_types() -> &'static [(i32, &'static str)] {
+    HASH_TYPES
+}
 
 /// hashcat's name for a hash type, or `None` for a mode not in the table.
 pub fn hash_type_name(mode: i32) -> Option<&'static str> {

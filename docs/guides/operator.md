@@ -99,7 +99,12 @@ Agents fetch the wordlists and rules a job needs from the control plane the firs
 
 Open **Submit a job**:
 
-1. **Drop a hash file** (or click to choose). The hash mode (`-m`) is guessed from the first line and pre-selected; change it from the list or enter a **Custom -m** if the guess is wrong.
+1. **Drop a hash file** (or click to choose). flamejob compares up to 50 lines with the hash formats hashcat knows.
+   - If one **hash type** stands out, it is selected. Other types that fit are listed under the field; click one to switch.
+   - If several fit equally well, you have to choose. A bare 32-character hash can be MD5, NTLM, MD4 or others, and nothing in it says which, so go by where it came from.
+   - If a line doesn't match the ones before it, split the file: a job cracks one type.
+
+   To choose yourself, type part of a name or a hashcat `-m` number. A number that isn't in the list (a type from a newer hashcat) works too, if your agents' hashcat supports it.
 2. Give the job a **Job name**, and tick **sensitive** if the hashes must stay off cloud machines (§4).
 3. Choose how to compose the attack:
    - **Structured** — pick the **Attack** and fill in what it needs from dropdowns: dictionary (wordlist, optional **Rule**), combinator (wordlist + **Second wordlist**), mask (**Mask**), wordlist + mask, or mask + wordlist.

@@ -141,6 +141,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/jobs/:id/preempt", post(crate::preempt::preempt_job))
         .route("/jobs/:id/scale", post(crate::preempt::scale_job))
+        .route("/hash-types", get(list_hash_types))
+        .route("/hash-types/detect", post(detect_hash_type))
         .route("/hashlists", get(list_hashlists).post(create_hashlist))
         .route("/hashlists/:id/cracked", get(list_cracked))
         .route("/hashlists/:id/sensitive", put(set_hashlist_sensitive))
@@ -1974,6 +1976,55 @@ pub async fn delete_agent(
 }
 
 // ---- hashlists ----
+
+fn hash_type_view(mode: i32, name: &str) -> HashTypeView {
+    HashTypeView {
+        mode,
+        name: name.to_string(),
+        common: flamejob_core::hash_detect::COMMON_HASH_TYPES.contains(&mode),
+    }
+}
+
+#[utoipa::path(
+    get, path = "/hash-types", tag = "hashlists", security(("bearer" = [])),
+    responses((status = 200, body = Vec<HashTypeView>, description = "Common types first, then by number"))
+)]
+async fn list_hash_types(_auth: AuthUser) -> Json<Vec<HashTypeView>> {
+    let common = flamejob_core::hash_detect::COMMON_HASH_TYPES;
+    let mut all: Vec<HashTypeView> = flamejob_core::hash_types()
+        .iter()
+        .map(|(mode, name)| hash_type_view(*mode, name))
+        .collect();
+    all.sort_by_key(|t| {
+        let rank = common.iter().position(|m| *m == t.mode);
+        (rank.unwrap_or(usize::MAX), t.mode)
+    });
+    Json(all)
+}
+
+/// Identify sample hash lines. Reads only the request: nothing is stored or
+/// logged, and no agent is asked.
+#[utoipa::path(
+    post, path = "/hash-types/detect", tag = "hashlists", security(("bearer" = [])),
+    request_body = HashDetectRequest,
+    responses((status = 200, body = HashDetectResponse), (status = 403, description = "Missing Ingest"))
+)]
+async fn detect_hash_type(
+    auth: AuthUser,
+    Json(body): Json<HashDetectRequest>,
+) -> Result<Json<HashDetectResponse>, AppError> {
+    auth.require(Capability::Ingest)?;
+    let found = flamejob_core::hash_detect::detect(body.lines.iter().map(String::as_str));
+    Ok(Json(HashDetectResponse {
+        candidates: found
+            .candidates
+            .iter()
+            .map(|m| hash_type_view(*m, flamejob_core::hash_type_name(*m).unwrap_or_default()))
+            .collect(),
+        suggested: found.suggested,
+        mixed_at: found.mixed_at,
+    }))
+}
 
 #[utoipa::path(
     get, path = "/hashlists", tag = "hashlists", security(("bearer" = [])),

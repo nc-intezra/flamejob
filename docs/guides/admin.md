@@ -599,6 +599,8 @@ Every route and the capability it requires. The authoritative, always-current co
 | `POST /jobs/{id}/priority` (override) | `ManageScheduling` |
 | `POST /jobs/{id}/preempt` | `ManageScheduling` |
 | `POST /jobs/{id}/scale` | `ManageScheduling` (+ `ManageCloud` for a `burst` block) |
+| `GET /hash-types` | any signed-in user |
+| `POST /hash-types/detect` | `Ingest` |
 | `GET /hashlists` | `ViewJobs` |
 | `POST /hashlists` | `Ingest` |
 | `PUT /hashlists/{id}/sensitive` | `Ingest` |
@@ -655,7 +657,7 @@ flamejob ships a browser dashboard alongside the TUI. It is a static single-page
 - **Pin** (`ManageAgents`) — click the job name to pin it to an agent or set it back to **Auto (any agent)** (§7).
 - **Error diagnosis** — an `error` job's state is a link that opens **What happened**, the likely cause and fixes, and each failed chunk; **Copy details** and **Run this job again** are in the popup (§11).
 
-**Submit a job** (`SubmitJobs`). Drop a hash file onto the panel (or click to choose) — the hash mode (`-m`) is auto-detected from the first line and pre-selected, or pick from the list or a **Custom -m**. Choose how to compose the job:
+**Submit a job** (`SubmitJobs`). Drop a hash file onto the panel (or click to choose) — the hash type (`-m`) is detected from its first lines and selected if one type stands out; otherwise choose from the types that fit, or search all of hashcat's types by name or number. Choose how to compose the job:
 
 - **Structured** — pick the attack (dictionary, combinator, mask, wordlist + mask, mask + wordlist) and its wordlist(s), mask and optional rule from dropdowns.
 - **Semi-custom** — the dropdowns plus **Extra tuning flags**, validated live against the allowlist.
