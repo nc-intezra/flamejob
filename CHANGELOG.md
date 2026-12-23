@@ -9,6 +9,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 No migration. The agents do not need upgrading for these.
 
 ### Added
+- **Every hashcat hash type in the submit form.** The list of 16 types plus
+  "Other" is now a search box over all 473 types of hashcat 6.2.6, by name or
+  number. A number that isn't listed still works. `GET /hash-types` returns the
+  list.
+- **Hash type detection for 417 types**, up from about a dozen patterns. It uses
+  the format rules of hashcat's own modules and checks up to 50 lines. If one type
+  stands out it is selected; if several fit, they are offered, likeliest first. A
+  file that mixes types is reported with the line where it changes.
+  `POST /hash-types/detect` does the same for API clients (needs `Ingest`; stores
+  nothing). No agent is involved. `tools/hash-types/generate.py` rebuilds the
+  tables for a newer hashcat.
 - **The hash type of every job.** The Jobs panel (Active and Completed) has a
   **Type** column, and the job panel shows the name with its number, e.g.
   `NTLM (-m 1000)`. Names are hashcat's own (6.2.6); a mode without one shows its
@@ -30,11 +41,15 @@ No migration. The agents do not need upgrading for these.
   The new job would run without it, which used to happen silently.
 
 ### Changed
+- The submit form no longer starts on MD5: a job needs a hash type that was
+  detected or chosen (a full command's `-m` counts).
 - `PATCH /jobs/{id}`: `priority` is now optional; send `name`, `priority` or both.
 - The job panel's header wraps, so a long job name no longer pushes its buttons
   out of view.
 
 ### Fixed
+- AES Kerberos tickets (`$krb5tgs$17$`, `$18$`) were detected as 13100, the RC4
+  type. They are now 19600 and 19700.
 - **Running a full-custom job again with changes ran the original command.** A new
   attack, wordlist, mask or length was ignored, though the preview showed it. The
   new job is now a structured one with the change applied and the original's other

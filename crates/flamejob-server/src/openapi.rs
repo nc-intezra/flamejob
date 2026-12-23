@@ -63,6 +63,8 @@ impl Modify for SecurityAddon {
         crate::preempt::set_priority_override,
         crate::preempt::preempt_job,
         crate::preempt::scale_job,
+        crate::routes::list_hash_types,
+        crate::routes::detect_hash_type,
         crate::routes::list_hashlists,
         crate::routes::create_hashlist,
         crate::routes::set_hashlist_sensitive,
