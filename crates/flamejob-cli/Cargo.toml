@@ -20,6 +20,7 @@ assets = [
 [dependencies]
 flamejob-client = { path = "../flamejob-client" }
 flamejob-api = { path = "../flamejob-api" }
+flamejob-core = { path = "../flamejob-core" }
 clap = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

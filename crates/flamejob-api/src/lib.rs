@@ -210,6 +210,14 @@ pub struct JobView {
     pub name: String,
     /// The hashlist this job cracks (use `GET /hashlists/{id}/cracked`).
     pub hashlist_id: Uuid,
+    /// hashcat hash type (`-m`) of the job's hashlist. Null only when talking to
+    /// a server older than this field.
+    #[serde(default)]
+    pub hash_type: Option<i32>,
+    /// hashcat's name for `hash_type` (e.g. "NTLM"); null for a mode flamejob has
+    /// no name for.
+    #[serde(default)]
+    pub hash_type_name: Option<String>,
     #[schema(value_type = String)]
     pub state: JobState,
     pub priority: i32,
@@ -254,6 +262,14 @@ pub struct JobHistoryView {
     pub name: String,
     /// The hashlist this job cracked (use `GET /hashlists/{id}/cracked`).
     pub hashlist_id: Uuid,
+    /// hashcat hash type (`-m`) of the job's hashlist. Null only when talking to
+    /// a server older than this field.
+    #[serde(default)]
+    pub hash_type: Option<i32>,
+    /// hashcat's name for `hash_type` (e.g. "NTLM"); null for a mode flamejob has
+    /// no name for.
+    #[serde(default)]
+    pub hash_type_name: Option<String>,
     #[schema(value_type = String)]
     pub state: JobState,
     pub cracked: i32,
@@ -664,6 +680,9 @@ pub struct ScaleResponse {
 /// eligibility from the re-runner's own groups via `compute_eligibility`, exactly
 /// as a fresh submit. A re-run IS a submit: it is gated `SubmitJobs` and counts
 /// against the owner's fair-share / group submit quota.
+///
+/// Changing any input of a full-custom parent without sending a new `custom_raw`
+/// makes the clone a structured job with the parent's other inputs and flags.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct RerunRequest {
     /// New attack mode (`-a`). Enables mode escalation (e.g. 3 → 1/6/7).
@@ -686,6 +705,12 @@ pub struct RerunRequest {
     /// Second wordlist UUID for combinator / hybrid (reused ingested file).
     #[serde(default)]
     pub wordlist_file_id2: Option<Uuid>,
+    /// Replacement rule files, in the order they are applied (already-ingested
+    /// rule files). Omitted = keep the parent's; an empty list = run without
+    /// rules. Only for a wordlist attack (`-a 0`). Cannot be combined
+    /// with `custom_raw`.
+    #[serde(default)]
+    pub rule_file_ids: Option<Vec<Uuid>>,
     /// Replacement tuning flags; when present, replaces the parent's `extra_args`.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
@@ -719,6 +744,10 @@ pub struct RerunResponse {
     pub job: Option<JobView>,
     /// The mask the clone will run (after override / anti-redundancy transform).
     pub effective_mask: Option<String>,
+    /// The rule files the clone will run, in order. For a clone that stays
+    /// full-custom these are the parent's; its command is resolved on submit.
+    #[serde(default)]
+    pub effective_rule_file_ids: Vec<Uuid>,
     /// Preview keyspace of the region this re-run covers, as a decimal string
     /// (u128; may be very large). `None` ⇒ indeterminate (custom charset /
     /// overflow) — the authoritative K is hashcat's `--keyspace` probe at dispatch.
@@ -737,6 +766,9 @@ pub struct LineageEntry {
     pub attack_mode: i16,
     /// Compact key-config summary (mask / resource presence), for the UI.
     pub config_summary: String,
+    /// The rule files this job runs, in order (empty for none).
+    #[serde(default)]
+    pub rule_file_ids: Vec<Uuid>,
     /// Preview keyspace this ancestor searched, decimal string; `None` if unknown.
     pub searched_keyspace: Option<String>,
     /// `parent_job_id` of THIS entry (the next, older ancestor), or null at root.

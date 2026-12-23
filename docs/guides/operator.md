@@ -163,13 +163,17 @@ Admins can additionally override a job's priority, preempt it, pin it to one age
 
 Select a job and click **run again** to create a new job from it. Three choices:
 
-- **Same again** — the same attack and inputs (useful after adding hashes or fixing an agent).
+- **Same again** — the same attack and inputs (useful after adding hashes or fixing an agent). For a wordlist job you can also add or remove rules.
 - **Longer passwords** — for a mask job, try longer lengths without repeating what the original already searched. Set **Longest length to try** and choose whether to cover every length in between or **Only that length**.
-- **Different attack or inputs** — change the attack mode, mask, wordlists or flags.
+- **Different attack or inputs** — change the attack mode, mask, wordlists or rules.
 
-A preview shows the resulting mask, keyspace and any warnings before anything is created; then the new job is queued, named "*original* (re-run)" unless you rename it. Inputs the new attack doesn't use are dropped.
+**Rules** appears whenever the new job is a wordlist attack (`-a 0`), the only attack that takes rule files. It lists the files the new job will use, starting with the original's. **Remove** takes one out; **Add a rule file…** puts one at the end. They are applied in the order shown, and every rule in one file is combined with every rule in the next, so each file you add multiplies the work. Upload rule files in the Ingest panel first.
+
+A preview shows the resulting mask or rules, keyspace and any warnings before anything is created; then the new job is queued, named "*original* (re-run)". Use **rename** to change that. If the original was a full custom command and you change something, the new job becomes a structured one with your change and the original's other inputs. Inputs and flags the new attack doesn't use are dropped.
 
 **history** shows where a job came from (**Came from**) and which jobs were re-run from it. Re-run and history work for jobs still in the live queue, not for archived ones in the Completed tab.
+
+**rename** on the job panel changes a job's name at any time: queued, running, paused or finished, including archived jobs in the Completed tab. It doesn't affect the run or its results. It needs `SubmitJobs`; the old and new names go in the audit log.
 
 ## 8. When a job fails
 
@@ -199,7 +203,7 @@ Each line shows a hash and its cracked plaintext. The control plane stores plain
 
 *Requires `ViewStats` (devices, agents) and `ViewJobs` (jobs).*
 
-**Dashboard.** The Jobs panel shows each job's state, progress, speed and the agents running it; the Agents panel shows each agent with a Linux or Windows icon (or a dot) and its status — online, busy, away or error; the Devices panel has a row per GPU (`{gpu-name}[{index}]`) and host CPU with temperature, utilisation, fan, P-state, clocks and hashrate (`—` means not reported). Click the **Devices** heading to switch between a flat list and one tab per host. The theme button (top-right) offers Mission Control (the default), Tufte Dense, Workbench, Dark, Light and OLED; ⌘K / Ctrl-K opens a command palette to jump to a job or switch views.
+**Dashboard.** The Jobs panel shows each job's hash type, state, progress, speed and the agents running it; the Agents panel shows each agent with a Linux or Windows icon (or a dot) and its status — online, busy, away or error; the Devices panel has a row per GPU (`{gpu-name}[{index}]`) and host CPU with temperature, utilisation, fan, P-state, clocks and hashrate (`—` means not reported). Click the **Devices** heading to switch between a flat list and one tab per host. The theme button (top-right) offers Mission Control (the default), Tufte Dense, Workbench, Dark, Light and OLED; ⌘K / Ctrl-K opens a command palette to jump to a job or switch views.
 
 **TUI.** `flamejob-tui` reads the same server and token as the CLI: set `FJ_SERVER` (or it defaults to `http://localhost:8443`) and it uses your cached login token (or `FJ_TOKEN`). It shows the jobs queue, a per-job chunk breakdown, the aggregate keyspace / ETA, and devices and agents panels, refreshing about once a second.
 
@@ -238,6 +242,7 @@ This is the complete `fj` surface for an operator. **Global flags**, valid on ev
 | `fj job resume <id>` | Return a paused job to the queue. |
 | `fj job cancel <id>` | Cancel a job (terminal). |
 | `fj job prio <id> <priority>` | Re-prioritise a job; lower runs first. |
+| `fj job rename <id> <name>` | Rename a job, in any state. |
 | `fj job watch <id>` | Follow that job's events over SSE until Ctrl-C. |
 
 **Hashlists** (`fj hashlist …`)

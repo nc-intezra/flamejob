@@ -4,6 +4,47 @@ All notable changes to flamejob are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+No migration. The agents do not need upgrading for these.
+
+### Added
+- **The hash type of every job.** The Jobs panel (Active and Completed) has a
+  **Type** column, and the job panel shows the name with its number, e.g.
+  `NTLM (-m 1000)`. Names are hashcat's own (6.2.6); a mode without one shows its
+  number. `GET /jobs`, `GET /jobs/{id}` and `GET /jobs/history` return
+  `hash_type` and `hash_type_name`; `fj job ls` and the TUI's job panel show it
+  too.
+- **Add or remove rules when running a job again.** **Run again** lists the rule
+  files the new job will use, in order, under **Same again** and under
+  **Different attack or inputs**, whenever the new job is a wordlist attack
+  (`-a 0`, the only one that takes rule files). `POST /jobs/{id}/rerun` takes
+  `rule_file_ids`: omitted keeps the parent's rules, an empty list removes them.
+  The response has `effective_rule_file_ids`, and lineage entries have
+  `rule_file_ids`.
+- **Rename a job** in any state, including while it runs and after **Clear
+  finished**: **rename** on the job panel, `fj job rename <id> <name>`, or `name`
+  in `PATCH /jobs/{id}`. Needs `SubmitJobs`; audited as `job.rename` with the old
+  and new name.
+- A re-run preview warns when a rule file the job used has since been deleted.
+  The new job would run without it, which used to happen silently.
+
+### Changed
+- `PATCH /jobs/{id}`: `priority` is now optional; send `name`, `priority` or both.
+- The job panel's header wraps, so a long job name no longer pushes its buttons
+  out of view.
+
+### Fixed
+- **Running a full-custom job again with changes ran the original command.** A new
+  attack, wordlist, mask or length was ignored, though the preview showed it. The
+  new job is now a structured one with the change applied and the original's other
+  inputs and flags kept.
+- **Longer passwords repeated lengths already searched** when the original job
+  used `--increment`: its increment flags were carried over.
+- Changing the attack no longer fails on flags the new attack can't take
+  (`--increment`, custom charsets, `-j`/`-k`). They are left out, and the preview
+  says which.
+
 ## [2.7.4] - 2026-12-21
 
 **Upgrade the server and every agent together.** On 2.7.0 to 2.7.3, jobs on the

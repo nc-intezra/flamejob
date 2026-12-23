@@ -190,7 +190,11 @@ fn job_detail(f: &mut Frame, area: Rect, d: &Dashboard, st: &mut UiState) {
                 Style::default().fg(crack_color(j)),
             ),
         ]);
-        f.render_widget(Paragraph::new(summary), parts[0]);
+        let kind = Line::from(vec![
+            Span::styled("hash type  ", Style::default().fg(DIM)),
+            Span::styled(j.hash_type.clone(), Style::default().fg(INK)),
+        ]);
+        f.render_widget(Paragraph::new(vec![summary, kind]), parts[0]);
     }
 
     let header = Row::new(["CHUNK", "KEYSPACE", "PROGRESS", "SPEED", "STATE"])

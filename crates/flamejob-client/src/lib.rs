@@ -119,6 +119,16 @@ impl Client {
             .await?)
     }
 
+    /// Rename a job, in any state (requires SubmitJobs).
+    pub async fn rename_job(&self, id: Uuid, name: &str) -> Result<()> {
+        self.request(Method::PATCH, &format!("/jobs/{id}"))
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn set_priority(&self, id: Uuid, priority: i32) -> Result<()> {
         self.request(Method::PATCH, &format!("/jobs/{id}"))
             .json(&serde_json::json!({ "priority": priority }))

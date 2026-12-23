@@ -551,6 +551,52 @@ fn cross_check(spec: &OptSpec, ctx: &Ctx) -> Option<String> {
     None
 }
 
+/// Split already-validated flags into the ones to keep and the ones `drop`
+/// selects (each with its value). Unknown tokens are kept: `validate` runs on
+/// the result and is what rejects them.
+fn partition(tokens: &[String], drop: impl Fn(&OptSpec) -> bool) -> (Vec<String>, Vec<String>) {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let (spec, inline) = if let Some(rest) = tok.strip_prefix("--") {
+            let name = rest.split('=').next().unwrap_or(rest);
+            (lookup_long(name), rest.contains('='))
+        } else if let Some(rest) = tok.strip_prefix('-') {
+            let mut chars = rest.chars();
+            let spec = chars.next().and_then(lookup_short);
+            (spec, chars.next().is_some())
+        } else {
+            (None, false)
+        };
+        let takes_next = spec.is_some_and(|s| s.value != Flag) && !inline;
+        let end = (i + if takes_next { 2 } else { 1 }).min(tokens.len());
+        let out = if spec.is_some_and(&drop) {
+            &mut dropped
+        } else {
+            &mut kept
+        };
+        out.extend_from_slice(&tokens[i..end]);
+        i = end;
+    }
+    (kept, dropped)
+}
+
+/// Separate out the flags that can't be used with `attack_mode`, by the same
+/// rule `validate` rejects them. Returns `(kept, dropped)`.
+pub fn split_inapplicable(tokens: &[String], attack_mode: i16) -> (Vec<String>, Vec<String>) {
+    let ctx = Ctx { attack_mode };
+    partition(tokens, |s| cross_check(s, &ctx).is_some())
+}
+
+/// Remove `--increment`, `--increment-min` and `--increment-max`.
+pub fn without_increment(tokens: &[String]) -> Vec<String> {
+    partition(tokens, |s| {
+        matches!(s.long, "increment" | "increment-min" | "increment-max")
+    })
+    .0
+}
+
 /// Validate a pre-tokenised argument list (e.g. `JobConfig.extra_args`) in
 /// semi-custom mode against `ctx`. Pure and deterministic.
 pub fn validate(tokens: &[String], ctx: &Ctx) -> Report {
@@ -1266,6 +1312,31 @@ mod tests {
         let r = validate(&toks(&["--increment-max"]), &MASK);
         assert!(!r.ok);
         assert!(r.errors[0].reason.contains("expects a value"));
+    }
+
+    #[test]
+    fn flags_are_split_with_their_values() {
+        let t = toks(&[
+            "-O",
+            "-1",
+            "?l?d",
+            "--increment",
+            "--increment-min=3",
+            "--increment-max",
+            "8",
+            "-n",
+            "4",
+            "-2?u",
+        ]);
+        let (kept, dropped) = split_inapplicable(&t, 0);
+        assert_eq!(kept, toks(&["-O", "-n", "4"]));
+        assert!(validate(&kept, &WORDLIST).ok);
+        assert_eq!(dropped.len(), 7);
+        assert_eq!(split_inapplicable(&t, 3), (t.clone(), vec![]));
+        assert_eq!(
+            without_increment(&t),
+            toks(&["-O", "-1", "?l?d", "-n", "4", "-2?u"])
+        );
     }
 
     #[test]

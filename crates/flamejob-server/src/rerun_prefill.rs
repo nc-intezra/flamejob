@@ -48,30 +48,44 @@ pub struct RerunOverrides {
     /// Second wordlist for combinator / hybrid modes. Reuses an already-ingested
     /// resource UUID (no re-upload).
     pub wordlist_file_id2: Option<Uuid>,
+    /// Replacement rule files, in order. `Some(vec![])` removes them all; `None`
+    /// inherits the parent's.
+    pub rule_file_ids: Option<Vec<Uuid>>,
     /// Replacement tuning flags (`extra_args`). When `Some`, replaces the
     /// parent's `extra_args` wholesale; when `None`, the parent's are inherited.
     /// Either way the result is re-validated through `hcargs::validate`.
     pub extra_args: Option<Vec<String>>,
+    /// The re-run lengthens the parent's mask (`extend_to_len`).
+    pub extend: bool,
 }
 
 /// Build the clone's `(JobConfig, attack_mode)` by seeding from the parent's
 /// persisted config + attack_mode, then applying the body overrides. Pure.
 ///
 /// Resource UUIDs (`wordlist_file_id`, `rule_file_ids`) are **reused** from the
-/// parent unchanged — a re-run never re-uploads (the body can only *add* a second
-/// wordlist via `wordlist_file_id2`). The result still passes through
-/// `hcargs::validate` in the handler; this function performs no validation.
+/// parent unless overridden with other already-ingested files — a re-run never
+/// re-uploads. The result still passes through `hcargs::validate` in the handler;
+/// this function performs no validation.
+///
+/// Changing any input of a full-custom parent (attack, mask, wordlists, rules,
+/// flags or length) without a new command turns the clone into a structured job.
+/// A full-custom submit re-derives everything from `custom_raw`, which would
+/// silently run the original command again; the parent's stored config already holds
+/// the resolved files, mask and flags of that command, so nothing is lost.
 pub fn merge_config(
     parent: &JobConfig,
     parent_attack_mode: i16,
     ov: &RerunOverrides,
 ) -> (JobConfig, i16) {
     let attack_mode = ov.attack_mode.unwrap_or(parent_attack_mode);
-    let cfg = JobConfig {
+    let mut cfg = JobConfig {
         // Reused resource UUIDs — never re-uploaded.
         wordlist_file_id: ov.wordlist_file_id.or(parent.wordlist_file_id),
         wordlist_file_id2: ov.wordlist_file_id2.or(parent.wordlist_file_id2),
-        rule_file_ids: parent.rule_file_ids.clone(),
+        rule_file_ids: ov
+            .rule_file_ids
+            .clone()
+            .unwrap_or_else(|| parent.rule_file_ids.clone()),
         // Override-or-inherit scalars.
         mask: ov.mask.clone().or_else(|| parent.mask.clone()),
         extra_args: ov
@@ -86,6 +100,18 @@ pub fn merge_config(
         // scaling decision, never inherited into a new submit.
         burst: None,
     };
+    let changes_inputs = attack_mode != parent_attack_mode
+        || ov.mask.is_some()
+        || ov.wordlist_file_id.is_some()
+        || ov.wordlist_file_id2.is_some()
+        || ov.rule_file_ids.is_some()
+        || ov.extra_args.is_some()
+        || ov.extend;
+    let wants_command = ov.custom_raw.is_some() || ov.arg_mode == Some(ArgMode::FullCustom);
+    if changes_inputs && !wants_command && cfg.arg_mode == ArgMode::FullCustom {
+        cfg.arg_mode = ArgMode::Structured;
+        cfg.custom_raw = None;
+    }
     (cfg, attack_mode)
 }
 
@@ -615,6 +641,87 @@ mod rerun_tests {
             cfg.extra_args,
             vec!["--kernel-accel".to_string(), "2".into()]
         );
+    }
+
+    #[test]
+    fn merge_rules_replace_remove_or_inherit() {
+        let (r1, r2, r3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut p = parent_mask_cfg("?a", &[]);
+        p.rule_file_ids = vec![r1, r2];
+        let with = |rules: Option<Vec<Uuid>>| {
+            let ov = RerunOverrides {
+                rule_file_ids: rules,
+                ..Default::default()
+            };
+            merge_config(&p, 0, &ov).0.rule_file_ids
+        };
+        assert_eq!(with(None), vec![r1, r2]);
+        assert_eq!(with(Some(vec![r3, r1])), vec![r3, r1]); // order kept
+        assert!(with(Some(vec![])).is_empty());
+    }
+
+    #[test]
+    fn changing_rules_on_a_full_custom_parent_keeps_its_inputs_and_flags() {
+        let (wl, r1, r2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut p = parent_mask_cfg("", &["-O"]);
+        p.mask = None;
+        p.wordlist_file_id = Some(wl);
+        p.rule_file_ids = vec![r1];
+        p.arg_mode = ArgMode::FullCustom;
+        p.custom_raw = Some("-a 0 -O words.txt -r one.rule".into());
+
+        // Untouched rules: still the typed command.
+        let (same, _) = merge_config(&p, 0, &RerunOverrides::default());
+        assert_eq!(same.arg_mode, ArgMode::FullCustom);
+        assert_eq!(same.custom_raw, p.custom_raw);
+
+        // Changed rules: structured, so the submit can't re-read the old `-r`.
+        let ov = RerunOverrides {
+            rule_file_ids: Some(vec![r1, r2]),
+            ..Default::default()
+        };
+        let (cfg, am) = merge_config(&p, 0, &ov);
+        assert_eq!(am, 0);
+        assert_eq!(cfg.arg_mode, ArgMode::Structured);
+        assert_eq!(cfg.custom_raw, None);
+        assert_eq!(cfg.wordlist_file_id, Some(wl));
+        assert_eq!(cfg.rule_file_ids, vec![r1, r2]);
+        assert_eq!(cfg.extra_args, vec!["-O".to_string()]);
+    }
+
+    #[test]
+    fn changing_any_input_of_a_full_custom_parent_leaves_the_typed_command() {
+        let mut p = parent_mask_cfg("?a?a", &[]);
+        p.arg_mode = ArgMode::FullCustom;
+        p.custom_raw = Some("-a 3 ?a?a".into());
+        let id = Some(Uuid::new_v4());
+        let d = RerunOverrides::default;
+        #[rustfmt::skip]
+        let changes = [
+            RerunOverrides { attack_mode: Some(0), ..d() },
+            RerunOverrides { mask: Some("?d".into()), ..d() },
+            RerunOverrides { wordlist_file_id: id, ..d() },
+            RerunOverrides { wordlist_file_id2: id, ..d() },
+            RerunOverrides { extra_args: Some(vec![]), ..d() },
+            RerunOverrides { extend: true, ..d() },
+        ];
+        for ov in changes {
+            let (cfg, _) = merge_config(&p, 3, &ov);
+            assert_eq!(cfg.arg_mode, ArgMode::Structured, "{ov:?}");
+            assert_eq!(cfg.custom_raw, None);
+        }
+        // The same attack again, or a new command, stays full-custom.
+        let same = RerunOverrides {
+            attack_mode: Some(3),
+            ..d()
+        };
+        assert_eq!(merge_config(&p, 3, &same).0.arg_mode, ArgMode::FullCustom);
+        let typed = RerunOverrides {
+            custom_raw: Some("-a 3 ?d".into()),
+            mask: Some("?d".into()),
+            ..d()
+        };
+        assert_eq!(merge_config(&p, 3, &typed).0.arg_mode, ArgMode::FullCustom);
     }
 
     #[test]

@@ -363,6 +363,16 @@
   .agent-cell{font-family:var(--mono);font-size:12px;color:var(--ink)}
   .agent-cell.none{color:var(--dim)}
   .agent-pin-badge{color:var(--warn)}
+  /* The job panel's header holds a name of any length and up to eight buttons:
+     wrap onto more lines rather than push buttons out of the panel. */
+  #detailPanel .head{flex-wrap:wrap;row-gap:6px}
+  #detailTitle{min-width:0;overflow-wrap:anywhere}
+  #detailCtl{flex-wrap:wrap}
+  #detailTabs button,#detailCtl button{white-space:nowrap}
+  /* Hash type being cracked: long hashcat names are cut, full text on hover. */
+  .hashtype{display:inline-block;max-width:20ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+  .rule-row{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px}
+  .rule-row .nm{flex:1;min-width:0;overflow-wrap:anywhere;font-family:var(--mono);font-size:12px}
   /* A job name that opens the pin menu on click (manage_agents only). */
   .jobname.pinnable{cursor:pointer;border-bottom:1px dashed var(--border)}
   .jobname.pinnable:hover{color:var(--warn);border-bottom-color:var(--warn)}
@@ -761,11 +771,11 @@
       </div>
       <div class="body">
         <table id="jobsTable">
-          <thead><tr><th>Job</th><th>State</th><th>Progress</th><th class="trendcol">Trend</th><th>Speed</th><th>ETA</th><th>Cracked</th><th class="agentcol">Agent</th></tr></thead>
+          <thead><tr><th>Job</th><th>Type</th><th>State</th><th>Progress</th><th class="trendcol">Trend</th><th>Speed</th><th>ETA</th><th>Cracked</th><th class="agentcol">Agent</th></tr></thead>
           <tbody id="jobsBody"></tbody>
         </table>
         <table id="jobsHistTable" style="display:none">
-          <thead><tr><th>Job</th><th>State</th><th>Cracked</th><th>Finished</th></tr></thead>
+          <thead><tr><th>Job</th><th>Type</th><th>State</th><th>Cracked</th><th>Finished</th></tr></thead>
           <tbody id="jobsHistBody"></tbody>
         </table>
       </div>
@@ -1310,6 +1320,10 @@ function resetDetail(){
 }
 document.addEventListener("keydown", e=>{ if((e.key==="r"||e.key==="R") && S.token && document.activeElement.tagName!=="INPUT") tick(); });
 
+// The hash type a job is cracking: hashcat's name for it, or its number.
+function hashTypeText(j){ return j.hash_type==null ? "unknown type" : (j.hash_type_name ? j.hash_type_name+" (-m "+j.hash_type+")" : "-m "+j.hash_type); }
+function hashTypeEl(j){ return j.hash_type==null ? `<span class="dim">—</span>`
+  : `<span class="hashtype" title="${esc(hashTypeText(j))}">${esc(j.hash_type_name||("-m "+j.hash_type))}</span>`; }
 let JOBS = [];
 function renderJobs(jobs){
   JOBS = jobs;
@@ -1317,7 +1331,7 @@ function renderJobs(jobs){
   setJobPills(jobs);
   const table=document.getElementById("jobsTable");
   table.classList.toggle("show-agent", canSeeAgent());
-  const cols = (canSeeAgent()?7:6)+1;
+  const cols = (canSeeAgent()?8:7)+1;
   const body=document.getElementById("jobsBody");
   if(!jobs.length){ body.innerHTML = `<tr><td colspan="${cols}" class="empty">no jobs in the queue</td></tr>`; return; }
   const nameCell = j => canPin()
@@ -1326,6 +1340,7 @@ function renderJobs(jobs){
   body.innerHTML = jobs.map(j=>`
     <tr data-id="${esc(j.id)}" class="${j.id===S.selected?"rowsel":""}">
       <td>${nameCell(j)}</td>
+      <td>${hashTypeEl(j)}</td>
       <td>${stateEl(j.state, j.id)}</td>
       <td>${bar(j.progress, j.state)}</td>
       <td class="trendcol">${tufteJobSpark(j)}</td>
@@ -1359,7 +1374,8 @@ function renderDetailSummary(j){
         : ((j.running_agents||[]).length ? `<span class="dim">· on ${esc(j.running_agents.join(", "))}</span>` : ""))
     : "";
   document.getElementById("detailSummary").innerHTML =
-    `${stateEl(j.state, j.id)} <span class="num">${Math.round(j.progress*100)}%</span>`+
+    `${stateEl(j.state, j.id)} <span>${esc(hashTypeText(j))}</span>`+
+    `<span class="num">· ${Math.round(j.progress*100)}%</span>`+
     `<span class="dim">· ${fmtSpeed(j.speed)}</span>`+
     `<span class="warn">· ETA ${fmtEta(j.est_completion)}</span>`+
     `<span class="accent">· ${j.cracked}/${j.total} cracked</span>`+
@@ -1373,12 +1389,12 @@ function renderDetailSummary(j){
   [...tabs.querySelectorAll("button")].forEach(b=>b.onclick=()=>{ S.detailView=b.getAttribute("data-v"); renderDetailSummary(j); showDetailView(); });
   const ctl=document.getElementById("detailCtl");
   let ch="";
-  if(can("submit_jobs")) ch += `<button data-a="pause">pause</button><button data-a="resume">resume</button><button class="danger" data-a="cancel">cancel</button><button data-f="rerun" title="create a new job from this one">run again</button>`;
+  if(can("submit_jobs")) ch += `<button data-a="pause">pause</button><button data-a="resume">resume</button><button class="danger" data-a="cancel">cancel</button><button data-f="rerun" title="create a new job from this one">run again</button><button data-f="rename" title="change this job's name">rename</button>`;
   ch += `<button data-f="history" title="jobs this one came from, and jobs re-run from it">history</button>`;
   if(can("manage_scheduling") && j.state==="running") ch += `<button data-f="scale" title="use more machines for this job">speed up</button>`;
   ctl.innerHTML = ch;
   [...ctl.querySelectorAll("button[data-a]")].forEach(b=>b.onclick=()=>jobAction(j.id, b.getAttribute("data-a")));
-  const flows={rerun:openRerun, history:openHistory, scale:openScale};
+  const flows={rerun:openRerun, rename:openRename, history:openHistory, scale:openScale};
   [...ctl.querySelectorAll("button[data-f]")].forEach(b=>b.onclick=()=>flows[b.getAttribute("data-f")](j));
   // Hashlist sensitivity: anyone who can ingest may set or clear it, at any time.
   const hl=HL.get(j.hashlist_id);
@@ -1468,10 +1484,11 @@ let JOB_HIST = [];
 function renderJobHistory(items){
   JOB_HIST = items;
   const body=document.getElementById("jobsHistBody");
-  if(!items.length){ body.innerHTML=`<tr><td colspan="4" class="empty">no completed jobs yet</td></tr>`; return; }
+  if(!items.length){ body.innerHTML=`<tr><td colspan="5" class="empty">no completed jobs yet</td></tr>`; return; }
   body.innerHTML = items.map(j=>`
     <tr data-id="${esc(j.id)}" class="${j.id===S.selected?"rowsel":""}">
       <td><span class="jobname">${esc(j.name)}</span>${j.archived?` <span class="dim" title="cleared from the queue — kept for its cracked hashes">· archived</span>`:""}</td>
+      <td>${hashTypeEl(j)}</td>
       <td>${stateEl(j.state, j.id)}</td>
       <td class="num">${j.cracked}/${j.total}</td>
       <td class="dim num">${j.finished_at?new Date(j.finished_at).toLocaleString():"—"}</td>
@@ -1489,12 +1506,14 @@ function selectHistJob(id){
 function renderHistDetail(j){
   document.getElementById("detailTitle").textContent = "Job · " + j.name;
   document.getElementById("detailSummary").innerHTML =
-    `${stateEl(j.state, j.id)}`+
+    `${stateEl(j.state, j.id)} <span>${esc(hashTypeText(j))}</span>`+
     `<span class="accent">· ${j.cracked}/${j.total} cracked</span>`+
     (j.finished_at?`<span class="dim">· finished ${new Date(j.finished_at).toLocaleString()}</span>`:"")+
     (j.archived?`<span class="warn">· archived</span>`:"");
   document.getElementById("detailTabs").innerHTML = `<button class="on">Cracked (${j.cracked})</button>`;
-  document.getElementById("detailCtl").innerHTML = "";
+  const ctl=document.getElementById("detailCtl");
+  ctl.innerHTML = can("submit_jobs") ? `<button id="histRename" title="change this job's name">rename</button>` : "";
+  if(can("submit_jobs")) document.getElementById("histRename").onclick=()=>openRename(j);
   document.getElementById("chunksTable").style.display="none";
   document.getElementById("crackedTable").style.display="table";
   document.getElementById("detailAgg").style.display="none";
@@ -2363,6 +2382,29 @@ async function openDiagnosis(id){
   const rr=document.getElementById("diagRerun"); if(rr) rr.onclick=()=>openRerun(live);
 }
 
+// ---- rename (any state, including while running and after "Clear finished") ----
+function openRename(j){
+  openFlow("Rename job", `
+    <form id="rnForm">
+      <div class="flow-grid"><div class="fld wide"><label for="rnName">Job name</label><input id="rnName" maxlength="200" value="${esc(j.name)}" autocomplete="off"></div></div>
+      <div class="flow-actions"><button class="go" type="submit" id="rnGo">Save name</button><button class="iconbtn" type="button" id="rnCancel">Cancel</button></div>
+      <div class="result" id="rnOut"></div>
+    </form>`);
+  const inp=document.getElementById("rnName"), go=document.getElementById("rnGo");
+  const sync=()=>{ const v=inp.value.trim(); go.disabled = !v || v===j.name; };
+  inp.oninput=sync; sync(); inp.focus(); inp.select();
+  document.getElementById("rnCancel").onclick=closeFlow;
+  document.getElementById("rnForm").onsubmit=async e=>{
+    e.preventDefault(); if(go.disabled) return;
+    const name=inp.value.trim(), out=document.getElementById("rnOut"); go.disabled=true; out.textContent="";
+    try{
+      await api("/jobs/"+j.id,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({name})});
+      closeFlow(); flash("job renamed to "+name); await tick();
+      if(S.selected===j.id && S.selIsHist){ const h=JOB_HIST.find(x=>x.id===j.id); if(h){ S.selJob.name=h.name; renderHistDetail(h); } }
+    }catch(err){ out.style.color="var(--bad)"; out.textContent=err.detail||explainError(err); go.disabled=false; }
+  };
+}
+
 // ---- run again (re-run / extend) ----
 let RR={timer:null, seq:0};
 async function openRerun(j){
@@ -2371,16 +2413,22 @@ async function openRerun(j){
   let self=null; try{ const v=await api("/jobs/"+j.id+"/lineage"); self=(v.ancestry||[])[0]||null; }catch(e){}
   const pmask = self ? summaryMask(self.config_summary) : null;
   const plen = pmask ? maskLen(pmask) : 0;
-  const files = await api("/files").then(f=>f.filter(x=>x.kind==="wordlist")).catch(()=>[]);
+  let filesOk=true;
+  const allFiles = await api("/files").catch(()=>{ filesOk=false; return []; });
+  const files = allFiles.filter(x=>x.kind==="wordlist"), ruleFiles = allFiles.filter(x=>x.kind==="rule");
+  const ruleName = id => (allFiles.find(f=>f.id===id)||{}).name || (filesOk?"deleted rule file":"rule file "+id.slice(0,8));
+  // Rule files the new job will run, in order; starts as this job's own list.
+  const parentRules = (self&&self.rule_file_ids)||[];
+  let rules = parentRules.slice();
   const wopts = `<option value="">(keep this job's)</option>`+files.map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
   const curA = self ? self.attack_mode : 3;
   const aopts = [0,3,1,6,7].map(a=>`<option value="${a}"${a===curA?" selected":""}>${esc(attackName(a))}</option>`).join("");
   document.getElementById("flowBody").innerHTML = `
     <p class="modal-sub">Creates a new job on the same hashlist${self?` (now: ${esc(attackName(self.attack_mode))})`:""}. It counts as a new job against your group's limit.</p>
     <div class="flow-opts" id="rrHow">
-      <label class="flow-opt on"><input type="radio" name="rrHow" value="same" checked><span>Same again<span class="d">Run it exactly as before. Useful after adding hashes.</span></span></label>
+      <label class="flow-opt on"><input type="radio" name="rrHow" value="same" checked><span>Same again<span class="d">${curA===0?"Run it as before, or with rules added or removed.":"Run it exactly as before."} Useful after adding hashes.</span></span></label>
       <label class="flow-opt${pmask?"":" off"}"><input type="radio" name="rrHow" value="longer"${pmask?"":" disabled"}><span>Longer passwords<span class="d">${pmask?`This job's mask has ${plen} position${plen===1?"":"s"}. Go further without repeating that work.`:"Only for jobs that use a mask."}</span></span></label>
-      <label class="flow-opt"><input type="radio" name="rrHow" value="attack"><span>Different attack or inputs<span class="d">Change the attack, the wordlists or the mask.</span></span></label>
+      <label class="flow-opt"><input type="radio" name="rrHow" value="attack"><span>Different attack or inputs<span class="d">Change the attack, the wordlists, the rules or the mask.</span></span></label>
     </div>
     <div class="flow-grid" id="rrLonger" style="display:none">
       <div class="fld"><label for="rrLen">Longest length to try</label><input id="rrLen" type="number" min="${plen+1}" value="${plen+1}"></div>
@@ -2392,13 +2440,34 @@ async function openRerun(j){
       <div class="fld" id="rrW2Fld"><label for="rrW2">Second wordlist</label><select id="rrW2">${wopts}</select></div>
       <div class="fld wide" id="rrMaskFld"><label for="rrMask">Mask</label><input id="rrMask" placeholder="${pmask?"(keep this job's)":"?d?d?d?d"}" style="font-family:var(--mono)"></div>
     </div>
+    <div class="fld" id="rrRulesFld" style="display:none;margin:0 0 10px">
+      <label for="rrRuleAdd">Rules</label>
+      <div id="rrRules"></div>
+      <select id="rrRuleAdd" style="margin-top:6px"></select>
+      <div class="dim" id="rrRulesHint" style="font-size:11px;margin-top:3px;display:none">Applied in this order. Every rule in one file is combined with every rule in the next, so each file you add multiplies the work.</div>
+    </div>
     <div class="flow-prev" id="rrPrev"><span class="dim">checking…</span></div>
     <div class="flow-grid"><div class="fld wide"><label for="rrReason">Note for the audit log (optional)</label><input id="rrReason" maxlength="200"></div></div>
     <div class="flow-actions"><button class="go" id="rrGo" disabled>Start job</button><button class="iconbtn" id="rrCancel">Cancel</button></div>
     <div class="result" id="rrOut"></div>`;
   const how=()=> (document.querySelector('input[name="rrHow"]:checked')||{}).value||"same";
+  // Rules only work with a wordlist attack (-a 0), so they are offered only when
+  // the new job will be one.
+  const rulesApply=()=>{ const h=how(); return h==="same" ? curA===0 : h==="attack" && document.getElementById("rrA").value==="0"; };
+  const rulesChanged=()=> rules.join()!==parentRules.join();
+  const drawRules=()=>{
+    const box=document.getElementById("rrRules");
+    box.innerHTML = rules.length ? rules.map((id,i)=>`<div class="rule-row"><span class="dim">${i+1}.</span><span class="nm${filesOk&&!allFiles.some(f=>f.id===id)?" flow-warn":""}">${esc(ruleName(id))}</span><button type="button" class="iconbtn" data-i="${i}" aria-label="Remove ${esc(ruleName(id))}">Remove</button></div>`).join("")
+      : `<div class="dim" style="font-size:12px">No rules. The words are tried as they are.</div>`;
+    [...box.querySelectorAll("button[data-i]")].forEach(b=>b.onclick=()=>{ rules.splice(+b.getAttribute("data-i"),1); drawRules(); sync(); });
+    const add=document.getElementById("rrRuleAdd");
+    add.disabled=!ruleFiles.length;
+    add.innerHTML=`<option value="">${ruleFiles.length?"Add a rule file…":(filesOk?"(no rule files uploaded yet)":"(could not load the rule files)")}</option>`+ruleFiles.map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
+    document.getElementById("rrRulesHint").style.display = rules.length>1 ? "block":"none";
+  };
   const body=()=>{
     const b={}; const h=how();
+    if(rulesApply() && rulesChanged()) b.rule_file_ids=rules.slice();
     if(h==="longer"){ b.extend_to_len=parseInt(document.getElementById("rrLen").value,10)||plen+1; b.extend_increment=document.getElementById("rrRange").value==="range"; }
     if(h==="attack"){
       const a=parseInt(document.getElementById("rrA").value,10); const sp=Object.values(ATTACK_SPEC).find(x=>x.a===a)||{};
@@ -2416,6 +2485,7 @@ async function openRerun(j){
     [...document.querySelectorAll("#rrHow .flow-opt")].forEach(l=>l.classList.toggle("on", l.querySelector("input").checked));
     document.getElementById("rrLonger").style.display = h==="longer"?"grid":"none";
     document.getElementById("rrAttack").style.display = h==="attack"?"grid":"none";
+    showFld("rrRulesFld", rulesApply());
     if(h==="attack"){ const a=parseInt(document.getElementById("rrA").value,10); const sp=Object.values(ATTACK_SPEC).find(x=>x.a===a)||{};
       showFld("rrW1Fld",!!sp.w1); showFld("rrW2Fld",!!sp.w2); showFld("rrMaskFld",!!sp.mask); }
     clearTimeout(RR.timer); RR.timer=setTimeout(preview,250);
@@ -2431,6 +2501,7 @@ async function openRerun(j){
       // The preview figure is the mask's keyspace, so it is only the whole story for a pure mask attack.
       const sent=body(); const resultA = sent.attack_mode!=null ? sent.attack_mode : curA;
       h += (r.new_keyspace_preview && resultA===3) ? `Passwords to try: <b>${esc(fmtBig(r.new_keyspace_preview))}</b><br>` : `<span class="dim">The number of passwords to try is worked out when the job starts.</span><br>`;
+      if(resultA===0) h += (r.effective_rule_file_ids||[]).length ? `Rules: <span class="mono">${r.effective_rule_file_ids.map(id=>esc(ruleName(id))).join(", then ")}</span><br>` : `Rules: none<br>`;
       h += r.provenance ? `<span class="dim">${esc(r.provenance)}</span><br>` : "";
       h += (r.warnings||[]).map(w=>`<span class="flow-warn">⚠ ${esc(w)}</span><br>`).join("");
       prev.innerHTML=h; go.disabled=false;
@@ -2440,6 +2511,8 @@ async function openRerun(j){
     }
   }
   document.getElementById("flowBody").querySelectorAll("input,select").forEach(el=>{ el.addEventListener("input",sync); el.addEventListener("change",sync); });
+  document.getElementById("rrRuleAdd").onchange=e=>{ if(e.target.value){ rules.push(e.target.value); drawRules(); sync(); } };
+  drawRules();
   document.getElementById("rrCancel").onclick=closeFlow;
   document.getElementById("rrGo").onclick=async()=>{
     const go=document.getElementById("rrGo"), out=document.getElementById("rrOut"); go.disabled=true; out.textContent="";

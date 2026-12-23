@@ -96,6 +96,11 @@ enum JobCmd {
         id: Uuid,
         priority: i32,
     },
+    /// Rename a job (queued, running or finished)
+    Rename {
+        id: Uuid,
+        name: String,
+    },
     /// Follow job and task events over SSE
     Watch {
         id: Uuid,
@@ -216,7 +221,14 @@ async fn main() -> Result<()> {
                     print_json(&jobs)?;
                 } else {
                     for j in &jobs {
-                        println!("{}  {:<24}  {:?}  p{}", j.id, j.name, j.state, j.priority);
+                        let ty = j
+                            .hash_type
+                            .map(flamejob_core::hash_type_label)
+                            .unwrap_or_else(|| "-".into());
+                        println!(
+                            "{}  {:<24}  {:?}  p{}  {ty}",
+                            j.id, j.name, j.state, j.priority
+                        );
                     }
                 }
             }
@@ -268,6 +280,7 @@ async fn main() -> Result<()> {
             JobCmd::Resume { id } => client.job_action(id, "resume").await?,
             JobCmd::Cancel { id } => client.job_action(id, "cancel").await?,
             JobCmd::Prio { id, priority } => client.set_priority(id, priority).await?,
+            JobCmd::Rename { id, name } => client.rename_job(id, &name).await?,
             JobCmd::Watch { id } => {
                 let target = id.to_string();
                 println!("watching {target} (Ctrl-C to stop)");

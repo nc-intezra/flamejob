@@ -29,6 +29,10 @@ pub async fn fetch_dashboard(
         .map(|j| JobRow {
             id: j.id,
             name: j.name.clone(),
+            hash_type: j
+                .hash_type
+                .map(flamejob_core::hash_type_label)
+                .unwrap_or_else(|| "unknown type".into()),
             state: enum_str(&j.state),
             priority: j.priority,
             progress: j.progress,
