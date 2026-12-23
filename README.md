@@ -67,6 +67,14 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
   `wss://`, trusting the host's native roots plus an optional `--ca-bundle` for a
   private/Enterprise CA. See [docs/guides/tls.md](docs/guides/tls.md).
 
+## Installation guide
+
+New to flamejob? The [Installation, Usage and Administration Guide](docs/guides/installation-guide/FlameJob-Guide-2.7.4.pdf)
+goes from an empty Ubuntu 24.04 computer to a working 2.7.4 installation: a
+single server, distributed workers, and an optional standby server at a second
+site. It is laid out for double-sided printing in a three-ring binder. Edit the
+[Word version](docs/guides/installation-guide/FlameJob-Guide-2.7.4.docx).
+
 ## Workspace
 
 | Crate | Purpose |
