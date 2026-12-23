@@ -22,6 +22,7 @@ maintainer-scripts = "debian/"
 assets = [
     ["target/release/flamejobd", "usr/bin/", "755"],
     ["../../README.md", "usr/share/doc/flamejob-server/README.md", "644"],
+    ["../../deploy/install-hashcat.sh", "usr/share/flamejob-server/install-hashcat.sh", "755"],
     ["../../deploy/flamejob-server.service", "lib/systemd/system/flamejob-server.service", "644"],
 ]
 

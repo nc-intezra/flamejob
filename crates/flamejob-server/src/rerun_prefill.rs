@@ -16,9 +16,10 @@
 //!    `hcargs`. So anti-redundancy is a mask/increment transform, never an offset.
 //!  - `-O` candidate-length cap is a WARNING surface, never a block.
 //!  - A mode change alters positional arity → the handler re-runs
-//!    `flamejob_core::order_positionals`; the arity precondition check lives here.
+//!    `flamejob_core::attack_argv`; the arity precondition check lives here.
 
 use flamejob_api::{ArgMode, JobConfig};
+use flamejob_core::attack::{attack_uses, check_feed_args, check_mask, unsupported_mode, Need};
 use uuid::Uuid;
 
 // ===========================================================================
@@ -55,6 +56,9 @@ pub struct RerunOverrides {
     /// parent's `extra_args` wholesale; when `None`, the parent's are inherited.
     /// Either way the result is re-validated through `hcargs::validate`.
     pub extra_args: Option<Vec<String>>,
+    /// Replacement attack settings. `None` keeps the parent's while the attack mode
+    /// stays the same; they mean nothing to another mode.
+    pub feed_args: Option<Vec<String>>,
     /// The re-run lengthens the parent's mask (`extend_to_len`).
     pub extend: bool,
 }
@@ -88,6 +92,11 @@ pub fn merge_config(
             .unwrap_or_else(|| parent.rule_file_ids.clone()),
         // Override-or-inherit scalars.
         mask: ov.mask.clone().or_else(|| parent.mask.clone()),
+        feed_args: match &ov.feed_args {
+            Some(f) => f.clone(),
+            None if attack_mode == parent_attack_mode => parent.feed_args.clone(),
+            None => Vec::new(),
+        },
         extra_args: ov
             .extra_args
             .clone()
@@ -106,6 +115,7 @@ pub fn merge_config(
         || ov.wordlist_file_id2.is_some()
         || ov.rule_file_ids.is_some()
         || ov.extra_args.is_some()
+        || ov.feed_args.is_some()
         || ov.extend;
     let wants_command = ov.custom_raw.is_some() || ov.arg_mode == Some(ArgMode::FullCustom);
     if changes_inputs && !wants_command && cfg.arg_mode == ArgMode::FullCustom {
@@ -462,58 +472,59 @@ pub fn optimized_cap_warning(
 // 5. Mode-escalation arity precondition
 // ===========================================================================
 
-/// What second positional resource an attack mode requires beyond the first.
-/// What the merged clone can satisfy, derived from the merged `JobConfig`.
-#[derive(Debug, Clone, Copy)]
-pub struct AvailableResources {
-    pub has_wordlist1: bool,
-    pub has_wordlist2: bool,
-    pub has_mask: bool,
-}
-
-/// Check that an attack mode has the inputs it needs. Returns `Err(msg)` naming
-/// exactly what is missing or not allowed (handlers map this to `400`). Pure.
-///
-/// Mirrors `flamejob_core::order_positionals`, the single source of truth for
-/// which inputs each mode consumes:
-/// `-a 0` wordlist · `-a 1` wordlist + second wordlist · `-a 3` mask ·
-/// `-a 6` wordlist + mask · `-a 7` mask + wordlist (the FIRST wordlist).
-/// Rule files apply only to `-a 0`.
-pub fn check_attack_inputs(
-    attack_mode: i16,
-    avail: AvailableResources,
-    has_rules: bool,
-) -> Result<(), String> {
-    let (needs_w1, needs_w2, needs_mask) = match attack_mode {
-        0 => (true, false, false),
-        1 => (true, true, false),
-        3 => (false, false, true),
-        6 | 7 => (true, false, true),
-        other => {
-            return Err(format!(
-                "unsupported attack mode -a {other} (use 0, 1, 3, 6 or 7)"
-            ))
-        }
-    };
-    if needs_w1 && !avail.has_wordlist1 {
-        return Err(format!(
-            "-a {attack_mode} needs a wordlist (wordlist_file_id)"
-        ));
+/// Check that a job's config has what its attack mode needs. Returns `Err(msg)`
+/// naming exactly what is missing or not allowed (handlers map this to `400`). Pure.
+/// `flamejob_core::attack::attack_uses` says which inputs each mode takes.
+pub fn check_attack_inputs(attack_mode: i16, cfg: &JobConfig) -> Result<(), String> {
+    let uses = attack_uses(attack_mode).ok_or_else(|| unsupported_mode(attack_mode))?;
+    let mask = cfg.mask.as_deref().filter(|m| !m.trim().is_empty());
+    if uses.wordlist == Need::Required && cfg.wordlist_file_id.is_none() {
+        return Err(if attack_mode == 13 {
+            "-a 13 needs a token file: a wordlist with one token per line (wordlist_file_id)".into()
+        } else {
+            format!("-a {attack_mode} needs a wordlist (wordlist_file_id)")
+        });
     }
-    if needs_w2 && !avail.has_wordlist2 {
+    if uses.wordlist2 == Need::Required && cfg.wordlist_file_id2.is_none() {
         return Err(format!(
             "-a {attack_mode} needs a second wordlist (wordlist_file_id2)"
         ));
     }
-    if needs_mask && !avail.has_mask {
+    if uses.mask == Need::Required && mask.is_none() {
         return Err(format!("-a {attack_mode} needs a mask"));
     }
-    if has_rules && attack_mode != 0 {
+    if !uses.rules && !cfg.rule_file_ids.is_empty() {
         return Err(format!(
             "rule files can only be used with a wordlist attack (-a 0), not -a {attack_mode}"
         ));
     }
-    Ok(())
+    if let Some(m) = mask {
+        check_mask(attack_mode, m, cfg.wordlist_file_id2.is_some())?;
+    }
+    check_feed_args(attack_mode, &cfg.feed_args, mask.is_some())
+}
+
+/// Drop the inputs `attack_mode` does not take, so a stored config says what the job
+/// actually runs.
+pub fn drop_unused_inputs(attack_mode: i16, cfg: &mut JobConfig) {
+    let Some(uses) = attack_uses(attack_mode) else {
+        return;
+    };
+    if !uses.wordlist.used() {
+        cfg.wordlist_file_id = None;
+    }
+    if !uses.wordlist2.used() {
+        cfg.wordlist_file_id2 = None;
+    }
+    if !uses.mask.used() {
+        cfg.mask = None;
+    }
+    if !uses.rules {
+        cfg.rule_file_ids.clear();
+    }
+    if !uses.settings {
+        cfg.feed_args.clear();
+    }
 }
 
 /// Remove cloud-backed agents from a job's candidate agents (pure). Used when
@@ -582,6 +593,7 @@ mod rerun_tests {
             wordlist_file_id2: None,
             rule_file_ids: vec![],
             mask: Some(mask.to_string()),
+            feed_args: vec![],
             extra_args: extra.iter().map(|s| s.to_string()).collect(),
             custom_raw: None,
             arg_mode: ArgMode::Structured,
@@ -603,6 +615,7 @@ mod rerun_tests {
             wordlist_file_id2: None,
             rule_file_ids: vec![rule],
             mask: Some("?a?a".into()),
+            feed_args: vec![],
             extra_args: vec!["-O".into()],
             custom_raw: None,
             arg_mode: ArgMode::SemiCustom,
@@ -747,6 +760,7 @@ mod rerun_tests {
                 } else {
                     None
                 },
+                feed_args: vec![],
                 extra_args: if rng.boolean() {
                     vec!["-O".into()]
                 } else {
@@ -946,46 +960,91 @@ mod rerun_tests {
     // 4. Mode-escalation arity
     // =====================================================================
 
-    fn avail(w1: bool, w2: bool, mask: bool) -> AvailableResources {
-        AvailableResources {
-            has_wordlist1: w1,
-            has_wordlist2: w2,
-            has_mask: mask,
+    fn avail(w1: bool, w2: bool, mask: bool) -> JobConfig {
+        let mut c = parent_mask_cfg("?d?d", &[]);
+        c.wordlist_file_id = w1.then(Uuid::new_v4);
+        c.wordlist_file_id2 = w2.then(Uuid::new_v4);
+        if !mask {
+            c.mask = None;
         }
+        c
+    }
+
+    fn with_rules(mut c: JobConfig) -> JobConfig {
+        c.rule_file_ids = vec![Uuid::new_v4()];
+        c
     }
 
     #[test]
-    fn attack_inputs_match_order_positionals() {
+    fn attack_inputs_name_what_is_missing() {
         // -a 0: one wordlist.
-        assert!(check_attack_inputs(0, avail(true, false, false), false).is_ok());
-        assert!(check_attack_inputs(0, avail(false, false, true), false).is_err());
+        assert!(check_attack_inputs(0, &avail(true, false, false)).is_ok());
+        assert!(check_attack_inputs(0, &avail(false, false, true)).is_err());
         // -a 1: two wordlists.
-        assert!(check_attack_inputs(1, avail(true, true, false), false).is_ok());
-        assert!(check_attack_inputs(1, avail(true, false, true), false).is_err());
-        assert!(check_attack_inputs(1, avail(false, true, false), false).is_err());
+        assert!(check_attack_inputs(1, &avail(true, true, false)).is_ok());
+        assert!(check_attack_inputs(1, &avail(true, false, true)).is_err());
+        assert!(check_attack_inputs(1, &avail(false, true, false)).is_err());
         // -a 3: a mask, and no wordlist needed.
-        assert!(check_attack_inputs(3, avail(false, false, true), false).is_ok());
-        assert!(check_attack_inputs(3, avail(true, true, false), false).is_err());
+        assert!(check_attack_inputs(3, &avail(false, false, true)).is_ok());
+        assert!(check_attack_inputs(3, &avail(true, true, false)).is_err());
         // -a 6 and -a 7 both take the FIRST wordlist plus a mask; a second
         // wordlist neither helps nor is required.
         for m in [6, 7] {
-            assert!(check_attack_inputs(m, avail(true, false, true), false).is_ok());
-            assert!(check_attack_inputs(m, avail(true, true, false), false).is_err());
-            assert!(check_attack_inputs(m, avail(false, true, true), false).is_err());
+            assert!(check_attack_inputs(m, &avail(true, false, true)).is_ok());
+            assert!(check_attack_inputs(m, &avail(true, true, false)).is_err());
+            assert!(check_attack_inputs(m, &avail(false, true, true)).is_err());
         }
-        // Each accepted combination really fills both positionals where needed.
-        let (p, s) =
-            flamejob_core::order_positionals(7, Some("w1".into()), None, Some("?d?d".into()));
-        assert_eq!((p.as_deref(), s.as_deref()), (Some("?d?d"), Some("w1")));
     }
 
     #[test]
     fn attack_inputs_reject_rules_outside_wordlist_mode_and_unknown_modes() {
-        assert!(check_attack_inputs(0, avail(true, false, false), true).is_ok());
-        assert!(check_attack_inputs(1, avail(true, true, false), true).is_err());
-        assert!(check_attack_inputs(6, avail(true, false, true), true).is_err());
-        assert!(check_attack_inputs(2, avail(true, true, true), false).is_err());
-        assert!(check_attack_inputs(9, avail(true, true, true), false).is_err());
+        assert!(check_attack_inputs(0, &with_rules(avail(true, false, false))).is_ok());
+        assert!(check_attack_inputs(1, &with_rules(avail(true, true, false))).is_err());
+        assert!(check_attack_inputs(6, &with_rules(avail(true, false, true))).is_err());
+        assert!(check_attack_inputs(2, &avail(true, true, true)).is_err());
+        assert!(check_attack_inputs(9, &avail(true, true, true)).is_err());
+    }
+
+    #[test]
+    fn new_attack_inputs_are_checked() {
+        let cfg = |w1, w2, mask: &str, feed: &[&str]| {
+            let mut c = avail(w1, w2, !mask.is_empty());
+            if !mask.is_empty() {
+                c.mask = Some(mask.into());
+            }
+            c.feed_args = feed.iter().map(|s| s.to_string()).collect();
+            c
+        };
+        let ok = |a, c: &JobConfig| check_attack_inputs(a, c).is_ok();
+        assert!(ok(4, &cfg(false, false, "", &[])));
+        assert!(ok(4, &cfg(false, false, "?l?d", &["omen=0"])));
+        assert!(!ok(4, &cfg(false, false, "", &["/etc/passwd"])));
+        assert!(ok(10, &cfg(true, false, "", &["pw-min=8"])));
+        assert!(!ok(10, &cfg(false, false, "", &[])));
+        assert!(ok(12, &cfg(true, false, "?d?w", &[])));
+        assert!(ok(12, &cfg(true, true, "?w?q", &[])));
+        assert!(!ok(12, &cfg(true, false, "?d?d", &[])));
+        assert!(ok(13, &cfg(true, false, "?1?1", &[])));
+        assert!(!ok(13, &cfg(false, false, "?1?1", &[])));
+        // Settings belong to -a 4 and -a 10 only.
+        assert!(!ok(0, &cfg(true, false, "", &["omen=0"])));
+        assert!(!ok(4, &with_rules(cfg(false, false, "", &[]))));
+    }
+
+    #[test]
+    fn changing_the_attack_leaves_its_settings_behind() {
+        let mut parent = avail(true, false, false);
+        parent.feed_args = vec!["pw-min=8".into()];
+        let (same, _) = merge_config(&parent, 10, &RerunOverrides::default());
+        assert_eq!(same.feed_args, parent.feed_args);
+        let ov = RerunOverrides {
+            attack_mode: Some(4),
+            ..Default::default()
+        };
+        let (mut c, a) = merge_config(&parent, 10, &ov);
+        drop_unused_inputs(a, &mut c);
+        assert!(c.feed_args.is_empty() && c.wordlist_file_id.is_none());
+        assert!(check_attack_inputs(a, &c).is_ok());
     }
 
     #[test]

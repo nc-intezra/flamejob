@@ -58,6 +58,15 @@ jobs:
           cargo deb --no-build -p flamejob-tui
           ls -lh target/debian/*.deb
 
+      # An offline copy of the hashcat release flamejob needs, checked against the
+      # hashes pinned in the script. The script refuses anything else.
+      - name: Make the offline hashcat bundle
+        run: |
+          ./deploy/install-hashcat.sh --bundle hashcat-offline
+          VER=$(sed -n 's/^readonly HC_VERSION=//p' deploy/install-hashcat.sh)
+          tar -C hashcat-offline -czf "flamejob-hashcat-$VER-offline.tar.gz" .
+          sha256sum "flamejob-hashcat-$VER-offline.tar.gz"
+
       - name: Attach .deb packages to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,7 +76,7 @@ jobs:
           # otherwise leave its notes untouched; then (re)attach the packages.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
-          gh release upload "$TAG" target/debian/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" target/debian/*.deb flamejob-hashcat-*-offline.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
 
   windows-msi:
     name: build & attach Windows MSI (agent)

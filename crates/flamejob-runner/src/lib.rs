@@ -4,17 +4,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use flamejob_core::{
-    DeviceSpeed, Result, RunHandle, Runner, RunnerTask, StatusSink, StatusUpdate, TaskState,
+    attack::KEYSPACE_UNSTATED, attack_argv, DeviceSpeed, Result, RunHandle, Runner, RunnerTask,
+    StatusSink, StatusUpdate, TaskState,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod verify;
+pub use verify::verify_hashcat;
 
 /// Filesystem locations for a single task run.
 #[derive(Debug, Clone)]
@@ -73,38 +79,70 @@ impl LocalRunner {
 /// It carries the rules and every extra flag the run will get: `-O`, `-S`, `-t`
 /// and custom charsets change the keyspace, and so do rules under `-S`. A size
 /// measured without them makes the job stop early or run past the end.
-pub fn build_keyspace_args(task: &RunnerTask) -> Vec<String> {
+pub fn build_keyspace_args(task: &RunnerTask) -> std::result::Result<Vec<String>, String> {
+    let attack = attack_argv(task.attack_mode, &task.inputs)?;
     let mut args: Vec<String> = vec![
         "--keyspace".into(),
         "-m".into(),
         task.hash_type.to_string(),
         "-a".into(),
         task.attack_mode.to_string(),
-        task.primary.clone(),
     ];
-    args.extend(task.secondary.iter().cloned());
+    args.extend(attack.positionals);
+    args.extend(attack.options);
     for r in &task.rules {
         args.push("-r".into());
         args.push(r.clone());
     }
     args.extend(task.extra_args.iter().cloned());
-    args
+    Ok(args)
 }
 
+/// Attacks whose tables hashcat may shrink to fit a small GPU. That renumbers the
+/// keyspace, and hashcat only says so when it is not `--quiet`.
+fn watches_layout(attack_mode: i16) -> bool {
+    matches!(attack_mode, 4 | 10)
+}
+
+/// hashcat's messages for a table it cut, or an engine it changed, to suit the GPU.
+/// Positions then no longer mean what the keyspace probe measured.
+fn layout_changed(line: &str) -> bool {
+    [
+        "terminals cut at cost",
+        "escape trimmed for the device",
+        "escape dropped on the device",
+        "the ceiling the pool can hold",
+        "the weakest device offers",
+    ]
+    .iter()
+    .any(|m| line.contains(m))
+}
+
+/// The largest keyspace handed to the scheduler. PRINCE over a big wordlist counts
+/// past 64 bits; no fleet gets near this many positions, and the range arithmetic
+/// stays clear of overflow.
+pub const MAX_KEYSPACE: u64 = 1 << 62;
+
+/// How long `-a 10` may spend counting its keyspace. On a fast hash hashcat walks
+/// the units one by one, which can take minutes before it gives up.
+const PRINCE_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Build the hashcat argument vector for a task. Pure and unit-testable.
-pub fn build_args(task: &RunnerTask, paths: &RunnerPaths, session: &str) -> Vec<String> {
+pub fn build_args(
+    task: &RunnerTask,
+    paths: &RunnerPaths,
+    session: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let attack = attack_argv(task.attack_mode, &task.inputs)?;
     let mut args: Vec<String> = vec![
         "-m".into(),
         task.hash_type.to_string(),
         "-a".into(),
         task.attack_mode.to_string(),
         task.hash_file.clone(),
-        task.primary.clone(),
     ];
-    // Second positional for combinator (-a 1) / hybrid (-a 6/-a 7) attacks.
-    if let Some(sec) = &task.secondary {
-        args.push(sec.clone());
-    }
+    args.extend(attack.positionals);
+    args.extend(attack.options);
     for r in &task.rules {
         args.push("-r".into());
         args.push(r.clone());
@@ -123,15 +161,18 @@ pub fn build_args(task: &RunnerTask, paths: &RunnerPaths, session: &str) -> Vec<
         args.push(format!("--skip={}", task.keyspace_offset));
         args.push(format!("--limit={}", task.keyspace_len));
     }
-    args.push("--quiet".into());
+    if !watches_layout(task.attack_mode) {
+        args.push("--quiet".into());
+    }
     args.extend(task.extra_args.iter().cloned());
-    args
+    Ok(args)
 }
 
 #[derive(Debug, Deserialize)]
 struct HcStatus {
     status: i32,
-    progress: Option<[i64; 2]>,
+    // f64: the candidate counts of PCFG and PRINCE runs pass 64 bits.
+    progress: Option<[f64; 2]>,
     recovered_hashes: Option<[i64; 2]>,
     devices: Option<Vec<HcDevice>>,
     estimated_stop: Option<i64>,
@@ -154,11 +195,13 @@ fn status_to_task_state(code: i32) -> TaskState {
 }
 
 fn parse_status(line: &str, task_id: Uuid) -> Option<StatusUpdate> {
-    let s: HcStatus = serde_json::from_str(line).ok()?;
+    // Without --quiet hashcat clears its prompt line first, so the JSON may follow
+    // a carriage return and spaces.
+    let s: HcStatus = serde_json::from_str(line.get(line.find('{')?..)?).ok()?;
     let progress = s
         .progress
-        .filter(|p| p[1] > 0)
-        .map(|p| p[0] as f64 / p[1] as f64)
+        .filter(|p| p[1] > 0.0)
+        .map(|p| p[0] / p[1])
         .unwrap_or(0.0);
     let device_speeds: Vec<DeviceSpeed> = s
         .devices
@@ -263,34 +306,64 @@ fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+/// Why a chunk is failed rather than searched at the wrong positions.
+const RENUMBERED: &str =
+    "this GPU can't hold the attack's tables, so hashcat changed the keyspace \
+     and this chunk would have searched the wrong part of it";
+
+async fn stop_renumbered(flag: &AtomicBool, children: &Mutex<HashMap<Uuid, Child>>, task_id: Uuid) {
+    flag.store(true, Ordering::SeqCst);
+    if let Some(c) = children.lock().await.get_mut(&task_id) {
+        let _ = c.start_kill();
+    }
+}
+
 #[async_trait]
 impl Runner for LocalRunner {
     async fn keyspace(&self, task: &RunnerTask) -> Result<u64> {
-        let output = Command::new(&self.hashcat_bin)
-            .args(build_keyspace_args(task))
-            .output()
-            .await
-            .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
-        let s = String::from_utf8_lossy(&output.stdout);
-        s.trim().parse::<u64>().map_err(|_| {
-            // Say what hashcat said, not just that its output wasn't a number.
-            let mut tail = OutputTail::default();
-            for l in s
-                .lines()
-                .chain(String::from_utf8_lossy(&output.stderr).lines())
-            {
-                tail.push(l);
+        let mut args = build_keyspace_args(task).map_err(flamejob_core::Error::Runner)?;
+        // hashcat locks its session name, and two probes can overlap.
+        args.push(format!("--session=probe-{}", Uuid::new_v4()));
+        let probe = Command::new(&self.hashcat_bin)
+            .args(args)
+            .kill_on_drop(true)
+            .output();
+        let output = if task.attack_mode == 10 {
+            match tokio::time::timeout(PRINCE_COUNT_TIMEOUT, probe).await {
+                Ok(o) => o,
+                Err(_) => {
+                    return Err(flamejob_core::Error::Runner(format!(
+                        "keyspace probe failed: the {KEYSPACE_UNSTATED} (counting took too long)"
+                    )))
+                }
             }
-            let (_, msg) = exit_outcome(
-                output.status.code().filter(|c| *c > 1).or(Some(255)),
-                exit_signal(&output.status),
-                &tail.text(),
-            );
-            flamejob_core::Error::Runner(format!(
-                "keyspace probe failed: {}",
-                msg.unwrap_or_default()
-            ))
-        })
+        } else {
+            probe.await
+        }
+        .map_err(|e| flamejob_core::Error::Runner(e.to_string()))?;
+        let s = String::from_utf8_lossy(&output.stdout);
+        let parsed = s.trim().parse::<u128>();
+        parsed
+            .map(|k| k.min(MAX_KEYSPACE as u128) as u64)
+            .map_err(|_| {
+                // Say what hashcat said, not just that its output wasn't a number.
+                let mut tail = OutputTail::default();
+                for l in s
+                    .lines()
+                    .chain(String::from_utf8_lossy(&output.stderr).lines())
+                {
+                    tail.push(l);
+                }
+                let (_, msg) = exit_outcome(
+                    output.status.code().filter(|c| *c > 1).or(Some(255)),
+                    exit_signal(&output.status),
+                    &tail.text(),
+                );
+                flamejob_core::Error::Runner(format!(
+                    "keyspace probe failed: {}",
+                    msg.unwrap_or_default()
+                ))
+            })
     }
 
     async fn start(&self, task: &RunnerTask, tx: StatusSink) -> Result<RunHandle> {
@@ -304,7 +377,7 @@ impl Runner for LocalRunner {
         }
         let session = task.task_id.to_string();
         let mut args = vec![format!("-w{}", self.workload)];
-        args.extend(build_args(task, &paths, &session));
+        args.extend(build_args(task, &paths, &session).map_err(flamejob_core::Error::Runner)?);
 
         let mut child = Command::new(&self.hashcat_bin)
             .args(&args)
@@ -323,11 +396,18 @@ impl Runner for LocalRunner {
         // hashcat's errors go to stderr (and a few to stdout); keep the last
         // lines of both so a failed chunk can say why it failed.
         let tail = Arc::new(Mutex::new(OutputTail::default()));
+        // Set when hashcat renumbered the keyspace for this GPU; the run is stopped.
+        let renumbered = Arc::new(AtomicBool::new(false));
+        let watch = watches_layout(task.attack_mode);
         let err_reader = stderr.map(|se| {
             let tail = tail.clone();
+            let (renumbered, children) = (renumbered.clone(), self.children.clone());
             tokio::spawn(async move {
                 let mut lines = BufReader::new(se).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if watch && layout_changed(&line) {
+                        stop_renumbered(&renumbered, &children, task_id).await;
+                    }
                     tail.lock().await.push(&line);
                 }
             })
@@ -344,6 +424,9 @@ impl Runner for LocalRunner {
                     last_progress = update.progress;
                     let _ = tx.send(update).await;
                 } else {
+                    if watch && layout_changed(&line) {
+                        stop_renumbered(&renumbered, &children, task_id).await;
+                    }
                     tail.lock().await.push(&line);
                 }
             }
@@ -358,6 +441,9 @@ impl Runner for LocalRunner {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
             }
             let (state, error) = match &status {
+                _ if renumbered.load(Ordering::SeqCst) => {
+                    (TaskState::Failed, Some(RENUMBERED.to_string()))
+                }
                 Ok(st) => exit_outcome(st.code(), exit_signal(st), &tail.lock().await.text()),
                 Err(e) => (
                     TaskState::Failed,
@@ -415,6 +501,14 @@ impl Runner for LocalRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamejob_core::AttackInputs;
+
+    fn wordlist(p: &str) -> AttackInputs {
+        AttackInputs {
+            wordlist: Some(p.into()),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn args_include_core_flags() {
@@ -423,8 +517,7 @@ mod tests {
             hash_type: 1000,
             attack_mode: 0,
             hash_file: "/tmp/hashes".into(),
-            primary: "/tmp/rockyou.txt".into(),
-            secondary: None,
+            inputs: wordlist("/tmp/rockyou.txt"),
             rules: vec!["/tmp/best64.rule".into()],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -437,7 +530,7 @@ mod tests {
             outfile: "/var/lib/flamejob/out".into(),
             restore: "/var/lib/flamejob/restore".into(),
         };
-        let args = build_args(&task, &paths, "sess");
+        let args = build_args(&task, &paths, "sess").unwrap();
         assert!(args.contains(&"--status-json".to_string()));
         assert!(args.contains(&"-m".to_string()));
         assert!(args.iter().any(|a| a == "/tmp/best64.rule"));
@@ -450,8 +543,7 @@ mod tests {
             hash_type: 1000,
             attack_mode: 0,
             hash_file: "/tmp/hashes".into(),
-            primary: "/tmp/words.txt".into(),
-            secondary: None,
+            inputs: wordlist("/tmp/words.txt"),
             rules: vec!["/tmp/a.rule".into(), "/tmp/b.rule".into()],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -459,7 +551,7 @@ mod tests {
             pinned_agent_id: None,
             allowed_agents: None,
         };
-        let k = build_keyspace_args(&task);
+        let k = build_keyspace_args(&task).unwrap();
         assert_eq!(k[0], "--keyspace");
         // hashcat takes no hash file with --keyspace.
         assert!(!k.iter().any(|a| a == "/tmp/hashes"));
@@ -468,7 +560,7 @@ mod tests {
             outfile: "/v/out".into(),
             restore: "/v/restore".into(),
         };
-        let run = build_args(&task, &paths, "sess");
+        let run = build_args(&task, &paths, "sess").unwrap();
         // Everything after `--keyspace` is also in the run, in the same order.
         let mut it = run.iter();
         for a in &k[1..] {
@@ -486,8 +578,10 @@ mod tests {
             hash_type: 0,
             attack_mode: 7,
             hash_file: "/tmp/hashes".into(),
-            primary: "?d?d".into(),
-            secondary: Some("/tmp/words.txt".into()),
+            inputs: AttackInputs {
+                mask: Some("?d?d".into()),
+                ..wordlist("/tmp/words.txt")
+            },
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -496,7 +590,7 @@ mod tests {
             allowed_agents: None,
         };
         assert_eq!(
-            build_keyspace_args(&task),
+            build_keyspace_args(&task).unwrap(),
             [
                 "--keyspace",
                 "-m",
@@ -519,8 +613,10 @@ mod tests {
             hash_type: 0,
             attack_mode: 1,
             hash_file: "/tmp/hashes".into(),
-            primary: "/tmp/left.txt".into(),
-            secondary: Some("/tmp/right.txt".into()),
+            inputs: AttackInputs {
+                wordlist2: Some("/tmp/right.txt".into()),
+                ..wordlist("/tmp/left.txt")
+            },
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -533,7 +629,7 @@ mod tests {
             outfile: "/v/out".into(),
             restore: "/v/restore".into(),
         };
-        let args = build_args(&task, &paths, "sess");
+        let args = build_args(&task, &paths, "sess").unwrap();
         let hi = args.iter().position(|a| a == "/tmp/hashes").unwrap();
         assert_eq!(args[hi + 1], "/tmp/left.txt");
         assert_eq!(args[hi + 2], "/tmp/right.txt");
@@ -606,5 +702,74 @@ mod tests {
         assert_eq!(u.device_speeds.len(), 2);
         assert_eq!(u.device_speeds[1].device_id, 2);
         assert_eq!(u.device_speeds[1].speed, 800);
+    }
+
+    fn new_mode(attack_mode: i16, inputs: AttackInputs) -> (Vec<String>, Vec<String>) {
+        let task = RunnerTask {
+            task_id: uuid::Uuid::nil(),
+            hash_type: 0,
+            attack_mode,
+            hash_file: "/tmp/hashes".into(),
+            inputs,
+            rules: vec![],
+            keyspace_offset: 5,
+            keyspace_len: 10,
+            extra_args: vec!["-n".into(), "4".into()],
+            pinned_agent_id: None,
+            allowed_agents: None,
+        };
+        let paths = RunnerPaths {
+            potfile: "/v/pot".into(),
+            outfile: "/v/out".into(),
+            restore: "/v/restore".into(),
+        };
+        (
+            build_keyspace_args(&task).unwrap(),
+            build_args(&task, &paths, "sess").unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_token_mask_sizes_and_runs_with_the_same_token_files() {
+        let (k, run) = new_mode(
+            13,
+            AttackInputs {
+                wordlist2: Some("/c/t2".into()),
+                mask: Some("?1?2".into()),
+                ..wordlist("/c/t1")
+            },
+        );
+        let want = ["?1?2", "-1", "/c/t1", "-2", "/c/t2", "-n", "4"];
+        assert_eq!(k[5..], want);
+        assert_eq!(
+            run[4..10],
+            ["/tmp/hashes", "?1?2", "-1", "/c/t1", "-2", "/c/t2"]
+        );
+        assert!(run.iter().any(|a| a == "--quiet"));
+    }
+
+    #[test]
+    fn pcfg_and_prince_run_unquiet_so_a_changed_layout_is_seen() {
+        let (k, run) = new_mode(4, AttackInputs::default());
+        assert_eq!(k, ["--keyspace", "-m", "0", "-a", "4", "-n", "4"]);
+        assert!(!run.iter().any(|a| a == "--quiet"));
+        let (_, run) = new_mode(10, wordlist("/w"));
+        assert!(!run.iter().any(|a| a == "--quiet"));
+        assert!(layout_changed(
+            "pcfg: terminals cut at cost 40 instead of 64, 3 lists shorter, 100 MiB instead of 761 MiB"
+        ));
+        assert!(layout_changed("prince: the pool needs 900 MiB and the weakest device offers 512 MiB, so the host engine takes the run"));
+        // Said on every slow hash, and the same on every machine.
+        assert!(!layout_changed(
+            "pcfg: host engine, every candidate is built here and copied over"
+        ));
+    }
+
+    #[test]
+    fn status_is_read_after_a_prompt_and_past_64_bits() {
+        let line = "\r      \r{ \"status\": 3, \"progress\": [112266638628445611823, 224533277256891223646] }";
+        let u = parse_status(line, uuid::Uuid::nil()).unwrap();
+        assert!((u.progress - 0.5).abs() < 1e-9);
+        assert!(parse_status("no json here", uuid::Uuid::nil()).is_none());
     }
 }

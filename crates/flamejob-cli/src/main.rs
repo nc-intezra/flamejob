@@ -69,10 +69,17 @@ enum JobCmd {
         name: String,
         /// A wordlist file id (UUID) already uploaded, or a path to a local
         /// wordlist file, which is uploaded for you.
+        ///
+        /// For a token mask (`-a 13`) this is the token file for `?1`: one token
+        /// per line.
         #[arg(long)]
         wordlist: Option<String>,
-        /// Mask string for a mask / brute-force attack (`-a 3`), e.g.
-        /// '?a?a?a?a?a?a'.
+        /// Second wordlist (`-a 1`; `?q` of `-a 12`; the `?2` token file of
+        /// `-a 13`): a file id or a local path, like --wordlist.
+        #[arg(long)]
+        wordlist2: Option<String>,
+        /// Mask, e.g. '?a?a?a?a?a?a' (`-a 3`), '?d?w?d?d' (`-a 12`, `?w` is the
+        /// word) or '?1?1?d' (`-a 13`). Optional for `-a 4`.
         #[arg(long)]
         mask: Option<String>,
         /// A rule file to apply (dictionary attacks): a file id (UUID) already
@@ -80,6 +87,10 @@ enum JobCmd {
         /// Repeat to apply several rule files in order.
         #[arg(long = "rule")]
         rules: Vec<String>,
+        /// Attack setting for PCFG (`-a 4`: a ruleset name, or omen=0) or PRINCE
+        /// (`-a 10`: pw-min=8). Repeat for several.
+        #[arg(long = "setting")]
+        settings: Vec<String>,
         #[arg(long, default_value_t = 100)]
         priority: i32,
     },
@@ -238,13 +249,19 @@ async fn main() -> Result<()> {
                 attack_mode,
                 name,
                 wordlist,
+                wordlist2,
                 mask,
                 rules,
+                settings,
                 priority,
             } => {
                 // Each file arg is an existing file id (UUID) or a local path,
                 // which is uploaded in the latter case.
                 let wordlist_file_id = match wordlist {
+                    None => None,
+                    Some(w) => Some(resolve_file_arg(&client, &w, "wordlist").await?),
+                };
+                let wordlist_file_id2 = match wordlist2 {
                     None => None,
                     Some(w) => Some(resolve_file_arg(&client, &w, "wordlist").await?),
                 };
@@ -259,9 +276,10 @@ async fn main() -> Result<()> {
                     priority: Some(priority),
                     config: JobConfig {
                         wordlist_file_id,
-                        wordlist_file_id2: None,
+                        wordlist_file_id2,
                         rule_file_ids,
                         mask,
+                        feed_args: settings,
                         extra_args: vec![],
                         custom_raw: None,
                         arg_mode: Default::default(),

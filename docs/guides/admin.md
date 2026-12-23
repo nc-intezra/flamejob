@@ -58,6 +58,21 @@ All state lives in one PostgreSQL database. Cracking is performed by hashcat, in
 
 **Prerequisites.** A Linux host — the packages and installer target **Ubuntu 22.04 or newer** — with `hashcat` on `PATH` and **PostgreSQL 16**. Ubuntu 22.04's own archive ships PostgreSQL 14, so for a local database on 22.04 add the PGDG repo (`apt.postgresql.org`) and install `postgresql-16`, or point at an external 16+ server. For GPU telemetry you also need the NVIDIA driver — without it flamejob still runs and reports host CPU/RAM only.
 
+**hashcat 8.1.0 or newer** is required on every machine that cracks: each agent, and the server only if it uses the local runner. Ubuntu's own packages are too old (22.04 has 6.2.5, 24.04 has 6.2.6, 26.04 has 7.1.2). Install it with the script in `deploy/`, also shipped in `/usr/share/flamejob-agent/` and `/usr/share/flamejob-server/`:
+
+```
+sudo ./install-hashcat.sh                 # uses a local copy if there is one, else downloads
+sudo ./install-hashcat.sh --offline       # never uses the network
+./install-hashcat.sh --bundle ./hashcat   # on a connected machine: make an offline copy
+sudo ./install-hashcat.sh --check         # check what is installed
+```
+
+Each release also attaches the offline copy as `flamejob-hashcat-8.1.0-offline.tar.gz`. The script accepts only the official release: it checks the archive's SHA-256 and MD5, or a hash over its files if it was repacked as `.zip` or `.tar.xz`. It removes Ubuntu's package, installs to `/usr/local` with a link at `/usr/bin/hashcat`, and confirms that PCFG, PRINCE, mask hybrid, token mask and a test crack work as each flamejob account. If anything fails, the previous hashcat is put back. It stops if hashcat is running, or if the change would lose a working CUDA setup.
+
+The runtime must be there first: the **NVIDIA driver 500 or newer**, with **CUDA Toolkit 12 or newer** for full speed (without it hashcat falls back to OpenCL, which is slower), or PoCL 5 or newer for a CPU. Ubuntu 22.04's own CUDA and PoCL packages are older than that.
+
+An agent without a usable hashcat exits at startup and says why; `fj-agent check-hashcat` gives the same answer by hand. The server refuses agents that don't report hashcat 8.1.0 or newer.
+
 There are four ways to run flamejob; the `.deb` packages are the recommended path.
 
 **Debian packages (recommended).** Each GitHub release attaches four `.deb`s, one per tool: `flamejob-server`, `flamejob-cli` (`fj`), `flamejob-tui`, and `flamejob-agent` (`fj-agent`), plus the Windows agent MSI. Install the ones a host needs with `apt` (use `./` and `apt`, not `dpkg -i`, so dependencies resolve):
@@ -235,7 +250,7 @@ Log verbosity is set with `FJ_LOG`. Note the agent's default `--server` port (`8
 
 **Agent-side data.** An agent keeps each chunk's hash file and results under `{data_dir}/jobs`, and a hashcat potfile, with no automatic clean-up. That potfile accumulates **cracked plaintext from every job the agent has run**, whoever submitted it. Keep `data_dir` readable only by the agent user, don't share worker hosts with untrusted users, and clear `{data_dir}/jobs` on a schedule that suits your retention policy.
 
-**Resilience and limits.** If an agent disconnects mid-chunk, the control plane fails its in-flight chunk so it is retried elsewhere; a reclaimed spot instance is handled the same way. The scheduler admits up to `[scheduler].max_concurrent_jobs` jobs at once and shares free slots between them by weighted fair share across directory groups (§16), in priority order within a group. All five hashcat attack types are supported: dictionary (`-a 0`, optionally with rules), combinator (`-a 1`), mask (`-a 3`) and the two hybrids (`-a 6`, `-a 7`). Rule files are accepted only with `-a 0`.
+**Resilience and limits.** If an agent disconnects mid-chunk, the control plane fails its in-flight chunk so it is retried elsewhere; a reclaimed spot instance is handled the same way. The scheduler admits up to `[scheduler].max_concurrent_jobs` jobs at once and shares free slots between them by weighted fair share across directory groups (§16), in priority order within a group. Nine hashcat attack types are supported: dictionary (`-a 0`, optionally with rules), combinator (`-a 1`), mask (`-a 3`), PCFG (`-a 4`), the hybrids (`-a 6`, `-a 7`, `-a 12`), PRINCE (`-a 10`) and token mask (`-a 13`). PCFG, PRINCE and token mask jobs stay on agents with the hashcat release that sized the job, so keep the fleet on one release. PCFG and PRINCE keep large tables on the GPU (about 760 MiB for the default PCFG ruleset); a chunk on a GPU that can't hold them fails with the reason instead of searching the wrong part. Rule files are accepted only with `-a 0`.
 
 **Pinning a job.** A superadmin or admin can pin a job to one agent from the dashboard (click the job name and choose an agent, or **Auto (any agent)** to unpin), or with `POST /jobs/{id}/pin` `{"agent_id": "…"}` / `DELETE /jobs/{id}/pin` (requires `ManageAgents`). A pinned job's chunks run only on that agent.
 
@@ -424,8 +439,10 @@ Takes **no arguments or subcommands**. All behaviour comes from configuration (b
 `fj job submit` flag notes:
 - `--hashlist <id>` *(required)* — the target hashlist's UUID.
 - `--name <n>` *(required)* — a human-readable job name.
-- `-a, --attack-mode <int>` — hashcat's `-a` value; default `0` (dictionary). `3` is mask; `6` and `7` (hybrid) take both `--wordlist` and `--mask`. Combinator (`-a 1`) needs a second wordlist, which `fj` has no flag for — use the dashboard or the API.
+- `-a, --attack-mode <int>` — hashcat's `-a` value; default `0` (dictionary). `3` is mask; `6` and `7` (hybrid) take both `--wordlist` and `--mask`. `4` is PCFG, `10` PRINCE, `12` a word inside a mask, `13` a token mask.
 - `--wordlist <id|path>` — **either** an already-uploaded file id (UUID) **or** a path to a local wordlist file, which `fj` uploads for you (as kind `wordlist`) and then references. A value that is neither a known UUID nor an existing file is rejected.
+- `--wordlist2 <id|path>` — the second wordlist of `-a 1` and `-a 12`, or the `?2` token file of `-a 13`.
+- `--setting <s>` — a setting of `-a 4` or `-a 10`, e.g. `pw-min=8`. Repeat for several.
 - `--mask <str>` — a hashcat mask (e.g. `?a?a?a?a`) for a mask attack (`-a 3`) or the mask side of a hybrid. Masks travel inline to agents.
 - `--rule <id|path>` — a rule file for a dictionary attack (`-a 0` only): an uploaded file id (UUID) or a local path, uploaded for you as kind `rule`. Repeatable — rule files apply in order.
 - `--priority <int>` — queue order, lower first; default `100`.

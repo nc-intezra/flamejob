@@ -46,6 +46,19 @@ async fn main() -> Result<()> {
     let cfg = config::Config::load()?;
     tracing::info!(bind = %cfg.server.bind, "starting flamejobd");
 
+    // The local runner cracks on this machine, so its hashcat must be able to run
+    // every attack. With remote agents each agent checks its own.
+    if cfg.scheduler.runner != "remote" {
+        let dir = std::path::PathBuf::from(&cfg.hashcat.data_dir);
+        tokio::fs::create_dir_all(&dir).await.ok();
+        match flamejob_runner::verify_hashcat(&cfg.hashcat.binary, &dir).await {
+            Ok(v) => tracing::info!(version = %v, "hashcat verified (local runner)"),
+            Err(e) => anyhow::bail!(
+                "the local runner can't start: {e}. If agents do the cracking, set [scheduler] runner = \"remote\""
+            ),
+        }
+    }
+
     let pool = flamejob_db::connect(&cfg.database.dsn, cfg.database.max_connections).await?;
     flamejob_db::migrate(&pool).await?;
 

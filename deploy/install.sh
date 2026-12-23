@@ -9,7 +9,14 @@ echo "flamejob installer"
 echo "=================="
 
 # 1. Dependency checks
-command -v hashcat >/dev/null 2>&1 || echo "WARN: hashcat not found on PATH"
+HC_VER=$(hashcat --version 2>/dev/null || true)
+if [ -z "$HC_VER" ] || ! dpkg --compare-versions "${HC_VER#v}" ge 8.1.0; then
+  echo "ERROR: flamejob needs hashcat 8.1.0 or newer (found: ${HC_VER:-none})." >&2
+  echo "  Install it first:  sudo $(cd "$(dirname "$0")" && pwd)/install-hashcat.sh" >&2
+  echo "  A server that sends all work to agents does not need hashcat: set" >&2
+  echo "  FLAMEJOB_SKIP_HASHCAT_CHECK=1 to continue without it." >&2
+  [ "${FLAMEJOB_SKIP_HASHCAT_CHECK:-0}" = 1 ] || exit 1
+fi
 command -v nvidia-smi >/dev/null 2>&1 || echo "WARN: nvidia-smi not found (NVIDIA driver?)"
 
 # This script lives in deploy/; resolve the repo root for binaries and the unit.

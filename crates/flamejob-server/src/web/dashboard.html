@@ -1655,7 +1655,7 @@ function renderAgents(agents){
       ? `<button class="agDel" data-id="${esc(a.id)}" title="Delete this agent (retire a replaced/unused agent)" aria-label="Delete agent ${esc(a.name)}">Delete</button>`
       : (manage ? `<span class="dim" title="Online agents can't be deleted — take it offline first">—</span>` : "");
     return `<tr>
-    <td>${agentDot(a.status, a.name, a.os)}</td><td class="dim mono">${esc(a.status)}</td>
+    <td${a.hashcat_version?` title="hashcat ${esc(a.hashcat_version)}"`:""}>${agentDot(a.status, a.name, a.os)}</td><td class="dim mono">${esc(a.status)}</td>
     <td class="dim num">${a.enrolled_at?new Date(a.enrolled_at).toLocaleString():"—"}</td>
     <td class="dim num">${a.last_seen?new Date(a.last_seen).toLocaleString():"—"}</td>
     <td class="num">${act}</td></tr>`;
@@ -1787,10 +1787,12 @@ function renderSubmit(){
             <input id="hashType" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="hashTypeList" autocomplete="off" spellcheck="false" placeholder="Search by name or number, e.g. ntlm or 1000">
             <div id="hashTypeList" class="ht-list" role="listbox" aria-label="Hash types"></div>
             <div id="hashFits" class="ht-fits" style="display:none"></div></div>
-          <div class="fld" id="attackFld"><label>Attack</label><select id="attack"><option value="mask">Mask / brute-force (-a 3)</option><option value="wordlist">Wordlist (-a 0)</option><option value="combinator">Two wordlists joined (-a 1)</option><option value="hybrid_wm">Wordlist, then mask (-a 6)</option><option value="hybrid_mw">Mask, then wordlist (-a 7)</option></select></div>
-          <div class="fld wide" id="maskFld"><label>Mask</label><input id="mask" value="?a?a?a?a?a?a" placeholder="?a?a?a?a"></div>
-          <div class="fld" id="wordlistFld" style="display:none"><label>Wordlist</label><select id="wordlist"></select></div>
-          <div class="fld" id="wordlist2Fld" style="display:none"><label>Second wordlist</label><select id="wordlist2"></select></div>
+          <div class="fld" id="attackFld"><label>Attack</label><select id="attack"><option value="mask">Mask / brute-force (-a 3)</option><option value="wordlist">Wordlist (-a 0)</option><option value="combinator">Two wordlists joined (-a 1)</option><option value="hybrid_wm">Wordlist, then mask (-a 6)</option><option value="hybrid_mw">Mask, then wordlist (-a 7)</option><option value="hybrid_in">Word inside a mask (-a 12)</option><option value="pcfg">PCFG, likeliest passwords first (-a 4)</option><option value="prince">PRINCE, chained words (-a 10)</option><option value="token">Token mask (-a 13)</option></select></div>
+          <div class="fld wide dim" id="attackHelp" style="display:none;font-size:12px"></div>
+          <div class="fld wide" id="maskFld"><label for="mask" id="maskLbl">Mask</label><input id="mask" value="?a?a?a?a?a?a" placeholder="?a?a?a?a"></div>
+          <div class="fld" id="wordlistFld" style="display:none"><label for="wordlist" id="wordlistLbl">Wordlist</label><select id="wordlist"></select></div>
+          <div class="fld" id="wordlist2Fld" style="display:none"><label for="wordlist2" id="wordlist2Lbl">Second wordlist</label><select id="wordlist2"></select></div>
+          <div class="fld wide" id="settingsFld" style="display:none"><label for="feedArgs">Settings (optional)</label><input id="feedArgs" spellcheck="false" style="font-family:var(--mono)"></div>
           <div class="fld" id="ruleFld" style="display:none"><label>Rule (optional)</label><select id="rule"><option value="">(none)</option></select></div>
           <div class="fld wide" id="semiFld" style="display:none"><label>Extra tuning flags</label><textarea id="customArgs" class="mono" rows="2" placeholder="-O -w 3 --increment-max 8"></textarea></div>
           <div class="fld wide" id="fullFld" style="display:none"><label>Full hashcat command</label><textarea id="fullCommand" class="mono" rows="2" placeholder="-m 1000 -a 0 rockyou.txt -r best64.rule -O"></textarea></div>
@@ -1821,17 +1823,37 @@ function renderSubmit(){
 // ---- custom-args modes (structured / semi-custom / full-custom) ----
 function curArgMode(){ const on=document.querySelector("#argMode .am-tab.on"); return on?on.dataset.m:"structured"; }
 // Which inputs each structured attack takes (mirrors the server's check_attack_inputs).
+// "opt" = optional. ex: a starting mask; l1/l2/lm: labels where the plain ones would mislead.
 const ATTACK_SPEC={
-  mask:      {a:3,w1:false,w2:false,mask:true, rule:false},
+  mask:      {a:3,w1:false,w2:false,mask:true, rule:false,ex:"?a?a?a?a?a?a"},
   wordlist:  {a:0,w1:true, w2:false,mask:false,rule:true },
   combinator:{a:1,w1:true, w2:true, mask:false,rule:false},
-  hybrid_wm: {a:6,w1:true, w2:false,mask:true, rule:false},
-  hybrid_mw: {a:7,w1:true, w2:false,mask:true, rule:false}};
+  hybrid_wm: {a:6,w1:true, w2:false,mask:true, rule:false,ex:"?d?d"},
+  hybrid_mw: {a:7,w1:true, w2:false,mask:true, rule:false,ex:"?d?d"},
+  hybrid_in: {a:12,w1:true,w2:"opt",mask:true, rule:false,ex:"?w?d?d",l1:"Wordlist (?w)",l2:"Second wordlist (?q, optional)",
+    help:"?w is where the word goes, e.g. ?d?w?d?d. Add ?q after it for a word from a second list."},
+  pcfg:      {a:4,w1:false,w2:false,mask:"opt",rule:false,ex:"",lm:"Only this shape (optional mask)",set:"keyboard-walks-russian or pwmin=8 omen=0",
+    help:"Needs no wordlist: hashcat's trained model of real passwords makes the guesses."},
+  prince:    {a:10,w1:true,w2:false,mask:false,rule:false,set:"pw-min=8 pw-max=16 elem-cnt-max=3",
+    help:"Joins words from one list into longer passwords. Lists of a few thousand words work best; long ones run slower on fast hash types."},
+  token:     {a:13,w1:true,w2:"opt",mask:true, rule:false,ex:"?1?1",l1:"Token file (?1)",l2:"Second token file (?2, optional)",
+    help:"Like a mask, but ?1 stands for a whole line of the token file: a word, a syllable, an emoji or a non-Latin letter. Upload it as a wordlist, one token per line."}};
+const MASK_EXAMPLES=Object.values(ATTACK_SPEC).map(x=>x.ex).filter(x=>x!=null);
+function splitArgs(v){ return v.trim().split(/\s+/).filter(Boolean); }
 function attackSpec(){ return ATTACK_SPEC[document.getElementById("attack").value]||ATTACK_SPEC.mask; }
 function argAttackMode(){ return attackSpec().a; }
 function showAttackFields(full){ const sp=attackSpec();
   showFld("maskFld",!full&&sp.mask); showFld("wordlistFld",!full&&sp.w1);
   showFld("wordlist2Fld",!full&&sp.w2); showFld("ruleFld",!full&&sp.rule);
+  showFld("settingsFld",!full&&!!sp.set);
+  const m=document.getElementById("mask");
+  // Swap one attack's starting mask for another's, but never a mask someone typed.
+  if(sp.ex!=null && MASK_EXAMPLES.includes(m.value.trim())) m.value=sp.ex;
+  document.getElementById("maskLbl").textContent=sp.lm||"Mask";
+  document.getElementById("wordlistLbl").textContent=sp.l1||"Wordlist";
+  document.getElementById("wordlist2Lbl").textContent=sp.l2||"Second wordlist";
+  document.getElementById("feedArgs").placeholder=sp.set||"";
+  const hp=document.getElementById("attackHelp"); hp.textContent=sp.help||""; hp.style.display=(!full&&sp.help)?"block":"none";
   if(!full&&(sp.w1||sp.w2)) loadFileOptions(); }
 function showFld(id,on){ const e=document.getElementById(id); if(e) e.style.display=on?"flex":"none"; }
 function applyArgMode(m){
@@ -1842,7 +1864,7 @@ function applyArgMode(m){
   showFld("semiFld",semi); showFld("fullFld",full);
   document.getElementById("argCheck").style.display=(semi||full)?"block":"none";
   document.getElementById("argHint").textContent = full
-    ? "Type the whole hashcat command (-a 0/1/3/6/7); -m/-a and resources are read from it (wordlists/rules must be ingested files)."
+    ? "Type the whole hashcat command (-a 0/1/3/4/6/7/10/12/13); -m/-a and resources are read from it (wordlists/rules must be ingested files)."
     : semi ? "Structured fields stay in control; add only extra tuning flags here." : "";
   if(semi||full) runArgValidate(); else { ARG_OK=true; ARG_LAST=null; setSubmitEnabled(); }
 }
@@ -1872,6 +1894,7 @@ function renderArgCheck(r,mode){
     if(dd.wordlist2) parts.push(`<b>wordlist 2</b> ${esc(dd.wordlist2.raw)} (${esc(dd.wordlist2.status)})`);
     (dd.rules||[]).forEach(rr=>parts.push(`<b>rule</b> ${esc(rr.raw)} (${esc(rr.status)})`));
     if(dd.mask) parts.push(`<b>mask</b> ${esc(dd.mask)}`);
+    if((dd.feed_args||[]).length) parts.push(`<b>settings</b> ${esc(dd.feed_args.join(" "))}`);
     d.innerHTML="Derived: "+parts.join(" · ");
   } else d.textContent="";
 }
@@ -1995,7 +2018,7 @@ async function loadFileOptions(){
     const w=document.getElementById("wordlist"); const r=document.getElementById("rule"); const w2=document.getElementById("wordlist2");
     const keep=[w.value, w2.value, r.value];
     const wopts = wl.length?wl.map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join(""):`<option value="">(upload a wordlist first)</option>`;
-    w.innerHTML = wopts; w2.innerHTML = wopts;
+    w.innerHTML = wopts; w2.innerHTML = (attackSpec().w2==="opt"?`<option value="">(none)</option>`:"")+wopts;
     if(keep[0]) w.value=keep[0]; if(keep[1]) w2.value=keep[1];
     r.innerHTML = `<option value="">(none)</option>`+rl.map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
     if(keep[2]) r.value=keep[2];
@@ -2302,13 +2325,14 @@ async function submitJob(){
     }
     if(sp.w2){
       const wid2=document.getElementById("wordlist2").value;
-      if(!wid2){ out.textContent="Pick a second wordlist."; return; }
-      config.wordlist_file_id2=wid2;
+      if(!wid2 && sp.w2!=="opt"){ out.textContent="Pick a second wordlist."; return; }
+      if(wid2) config.wordlist_file_id2=wid2;
     }
     if(sp.mask){
-      const mask=document.getElementById("mask").value.trim(); if(!mask){ out.textContent="Enter a mask."; return; }
-      config.mask=mask;
+      const mask=document.getElementById("mask").value.trim(); if(!mask && sp.mask!=="opt"){ out.textContent="Enter a mask."; return; }
+      if(mask) config.mask=mask;
     }
+    if(sp.set) config.feed_args=splitArgs(document.getElementById("feedArgs").value);
     if(sp.rule){ const rid=document.getElementById("rule").value; if(rid) config.rule_file_ids=[rid]; }
     if(amode==="semi_custom"){
       if(ARG_LAST && !ARG_LAST.ok){ out.textContent="Fix the custom-flag errors first."; return; }
@@ -2363,7 +2387,7 @@ document.getElementById("flowClose").onclick=closeFlow;
 document.getElementById("flowModal").addEventListener("mousedown", e=>{ if(e.target.id==="flowModal") closeFlow(); });
 document.addEventListener("keydown", e=>{ if(e.key==="Escape" && document.getElementById("flowModal").style.display!=="none") closeFlow(); });
 
-const ATTACK_NAMES={0:"Wordlist",1:"Two wordlists joined",3:"Mask / brute-force",6:"Wordlist, then mask",7:"Mask, then wordlist"};
+const ATTACK_NAMES={0:"Wordlist",1:"Two wordlists joined",3:"Mask / brute-force",4:"PCFG",6:"Wordlist, then mask",7:"Mask, then wordlist",10:"PRINCE",12:"Word inside a mask",13:"Token mask"};
 function attackName(a){ return (ATTACK_NAMES[a]||"Attack")+" (-a "+a+")"; }
 // Number of positions in a mask: "?x" is one position, any other character is one.
 function maskLen(m){ let n=0; for(let i=0;i<m.length;i++){ if(m[i]==="?" && i+1<m.length) i++; n++; } return n; }
@@ -2492,7 +2516,7 @@ async function openRerun(j){
   let rules = parentRules.slice();
   const wopts = `<option value="">(keep this job's)</option>`+files.map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
   const curA = self ? self.attack_mode : 3;
-  const aopts = [0,3,1,6,7].map(a=>`<option value="${a}"${a===curA?" selected":""}>${esc(attackName(a))}</option>`).join("");
+  const aopts = [0,3,1,6,7,12,4,10,13].map(a=>`<option value="${a}"${a===curA?" selected":""}>${esc(attackName(a))}</option>`).join("");
   document.getElementById("flowBody").innerHTML = `
     <p class="modal-sub">Creates a new job on the same hashlist${self?` (now: ${esc(attackName(self.attack_mode))})`:""}. It counts as a new job against your group's limit.</p>
     <div class="flow-opts" id="rrHow">
@@ -2506,9 +2530,11 @@ async function openRerun(j){
     </div>
     <div class="flow-grid" id="rrAttack" style="display:none">
       <div class="fld wide"><label for="rrA">Attack</label><select id="rrA">${aopts}</select></div>
-      <div class="fld" id="rrW1Fld"><label for="rrW1">Wordlist</label><select id="rrW1">${wopts}</select></div>
-      <div class="fld" id="rrW2Fld"><label for="rrW2">Second wordlist</label><select id="rrW2">${wopts}</select></div>
+      <div class="fld wide dim" id="rrHelp" style="font-size:12px"></div>
+      <div class="fld" id="rrW1Fld"><label for="rrW1" id="rrW1Lbl">Wordlist</label><select id="rrW1">${wopts}</select></div>
+      <div class="fld" id="rrW2Fld"><label for="rrW2" id="rrW2Lbl">Second wordlist</label><select id="rrW2">${wopts}</select></div>
       <div class="fld wide" id="rrMaskFld"><label for="rrMask">Mask</label><input id="rrMask" placeholder="${pmask?"(keep this job's)":"?d?d?d?d"}" style="font-family:var(--mono)"></div>
+      <div class="fld wide" id="rrSetFld"><label for="rrSet">Settings (optional)</label><input id="rrSet" spellcheck="false" style="font-family:var(--mono)"></div>
     </div>
     <div class="fld" id="rrRulesFld" style="display:none;margin:0 0 10px">
       <label for="rrRuleAdd">Rules</label>
@@ -2546,6 +2572,7 @@ async function openRerun(j){
       if(sp.w1 && w1) b.wordlist_file_id=w1;
       if(sp.w2 && w2) b.wordlist_file_id2=w2;
       if(sp.mask && m) b.mask=m;
+      const st=splitArgs(document.getElementById("rrSet").value); if(sp.set && st.length) b.feed_args=st;
     }
     const why=document.getElementById("rrReason").value.trim(); if(why) b.reason=why;
     return b;
@@ -2557,7 +2584,10 @@ async function openRerun(j){
     document.getElementById("rrAttack").style.display = h==="attack"?"grid":"none";
     showFld("rrRulesFld", rulesApply());
     if(h==="attack"){ const a=parseInt(document.getElementById("rrA").value,10); const sp=Object.values(ATTACK_SPEC).find(x=>x.a===a)||{};
-      showFld("rrW1Fld",!!sp.w1); showFld("rrW2Fld",!!sp.w2); showFld("rrMaskFld",!!sp.mask); }
+      showFld("rrW1Fld",!!sp.w1); showFld("rrW2Fld",!!sp.w2); showFld("rrMaskFld",!!sp.mask); showFld("rrSetFld",!!sp.set);
+      document.getElementById("rrHelp").textContent=sp.help||""; showFld("rrHelp",!!sp.help);
+      document.getElementById("rrW1Lbl").textContent=sp.l1||"Wordlist"; document.getElementById("rrW2Lbl").textContent=sp.l2||"Second wordlist";
+      document.getElementById("rrSet").placeholder=sp.set?(a===curA?"(keep this job's)":sp.set):""; }
     clearTimeout(RR.timer); RR.timer=setTimeout(preview,250);
   };
   async function preview(){
