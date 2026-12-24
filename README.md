@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/flamejob-hero.jpg" alt="flamejob: a pearl-white lowrider with a gold-pinstriped flame job" width="100%">
+</p>
+
 # flamejob
 
 Distributed hashcat job queue with a web UI, a TUI, and a CLI over one
