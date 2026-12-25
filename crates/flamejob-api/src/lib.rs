@@ -1,7 +1,7 @@
 //! flamejob-api: the wire contract. Every DTO derives `ToSchema`; `ApiDoc`
 //! aggregates them so the OpenAPI document is generated from these types.
 use chrono::{DateTime, Utc};
-use flamejob_core::{JobState, Role, TaskState};
+use flamejob_core::{Capability, JobState, Role, TaskState};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -28,6 +28,12 @@ pub struct MeResponse {
     pub username: String,
     #[schema(value_type = Vec<String>)]
     pub roles: Vec<Role>,
+    /// What those roles allow, so a client can hide what the user can't do
+    /// without keeping its own copy of the role table. Empty when talking to a
+    /// server older than this field.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub capabilities: Vec<Capability>,
 }
 
 /// Which argument-composition mode produced this job's config. `Structured`
@@ -801,6 +807,10 @@ pub struct LineageEntry {
     pub attack_mode: i16,
     /// Compact key-config summary (mask / resource presence), for the UI.
     pub config_summary: String,
+    /// The mask, exactly as submitted. (`config_summary` can't be split on spaces to
+    /// get it back: a mask may contain them.)
+    #[serde(default)]
+    pub mask: Option<String>,
     /// The rule files this job runs, in order (empty for none).
     #[serde(default)]
     pub rule_file_ids: Vec<Uuid>,

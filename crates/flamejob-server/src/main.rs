@@ -24,6 +24,7 @@ mod settings;
 mod state;
 mod telemetry;
 mod web;
+mod web_next;
 
 use std::net::SocketAddr;
 

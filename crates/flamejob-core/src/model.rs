@@ -96,6 +96,17 @@ pub fn roles_have(roles: &[Role], cap: Capability) -> bool {
     roles.iter().any(|r| r.has(cap))
 }
 
+/// Everything the roles grant together, each capability once.
+pub fn capabilities_of(roles: &[Role]) -> Vec<Capability> {
+    let mut out = Vec::new();
+    for cap in roles.iter().flat_map(|r| r.capabilities()) {
+        if !out.contains(cap) {
+            out.push(*cap);
+        }
+    }
+    out
+}
+
 /// Whether a caller holding the `granter` roles may assign `target` to a user.
 ///
 /// `ManageUsers` alone lets a caller create accounts, but it must not let them
@@ -185,6 +196,19 @@ mod tests {
             assert!(can_grant_role(&[Role::Admin], target));
             assert!(can_grant_role(&[Role::Superadmin], target));
         }
+    }
+
+    #[test]
+    fn capabilities_are_the_union_of_the_roles() {
+        let both = capabilities_of(&[Role::Admin, Role::Operator]);
+        assert!(both.contains(&Capability::SubmitJobs));
+        assert!(both.contains(&Capability::ManageAgents));
+        assert_eq!(
+            both.iter().filter(|c| **c == Capability::Ingest).count(),
+            1,
+            "a capability two roles share is listed once"
+        );
+        assert!(capabilities_of(&[]).is_empty());
     }
 
     #[test]
