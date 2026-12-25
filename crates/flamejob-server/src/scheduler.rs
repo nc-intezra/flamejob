@@ -453,11 +453,16 @@ impl Scheduler {
         }
 
         self.sizing_failures.lock().await.remove(&job_id);
+        let total = inputs.total_keyspace;
         self.inputs.lock().await.insert(job_id, inputs);
-        sqlx::query("UPDATE jobs SET state = 'running', started_at = now() WHERE id = $1")
-            .bind(job_id)
-            .execute(&self.state.db)
-            .await?;
+        sqlx::query(
+            "UPDATE jobs SET state = 'running', started_at = now(), total_keyspace = $2 \
+             WHERE id = $1",
+        )
+        .bind(job_id)
+        .bind(total)
+        .execute(&self.state.db)
+        .await?;
         self.state.publish(Event::JobUpdated {
             job_id,
             state: JobState::Running,
@@ -1764,7 +1769,15 @@ impl Scheduler {
                 .fetch_all(&self.state.db)
                 .await
                 .ok()?;
-        // Overall progress = done keyspace / total keyspace across all chunks.
+        let whole: Option<i64> =
+            sqlx::query_scalar("SELECT total_keyspace FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(&self.state.db)
+                .await
+                .ok()?
+                .flatten();
+        // Overall progress = done keyspace / the job's whole keyspace. The chunks
+        // add up to less than that until the last one has been handed out.
         let prog = self.progress.lock().await;
         let mut total = 0f64;
         let mut done = 0f64;
@@ -1782,6 +1795,7 @@ impl Scheduler {
             }
         }
         drop(prog);
+        let total = total.max(whole.unwrap_or(0) as f64);
         if total <= 0.0 {
             return None;
         }

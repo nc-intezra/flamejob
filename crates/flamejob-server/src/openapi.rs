@@ -102,6 +102,8 @@ impl Modify for SecurityAddon {
         crate::pools::remove_pool_member,
         crate::routes::list_devices,
         crate::routes::device_history,
+        crate::integrations::job_status,
+        crate::integrations::results_feed,
         crate::agent::list_agents,
         crate::agent::create_claim,
         crate::agent::enroll,

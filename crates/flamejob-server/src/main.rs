@@ -10,6 +10,7 @@ mod error;
 mod fairness;
 mod fill_plan;
 mod hcargs;
+mod integrations;
 mod metrics;
 mod openapi;
 mod optlock;
@@ -24,6 +25,7 @@ mod settings;
 mod state;
 mod telemetry;
 mod web;
+mod web_next;
 
 use std::net::SocketAddr;
 

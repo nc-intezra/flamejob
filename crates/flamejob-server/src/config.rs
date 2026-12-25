@@ -193,6 +193,11 @@ pub struct WebCfg {
     /// (the API is still protected by bearer-token auth).
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Also serve the 3.0 interface at `/next/` on the dashboard's address, with
+    /// the API under `/api` on the same origin. Off by default while it is a
+    /// preview; the dashboard at `/` is unchanged either way.
+    #[serde(default)]
+    pub next_ui: bool,
 }
 
 fn default_https_bind() -> String {
@@ -306,6 +311,7 @@ impl Default for WebCfg {
             theme: "mission".into(),
             https_bind: default_https_bind(),
             allowed_origins: Vec::new(),
+            next_ui: false,
         }
     }
 }
