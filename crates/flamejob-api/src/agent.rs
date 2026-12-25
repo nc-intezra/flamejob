@@ -52,6 +52,10 @@ pub struct AgentInfo {
     /// reconnected since. Lets the dashboard show an OS-specific status icon.
     #[serde(default)]
     pub os: Option<String>,
+    /// Whether the agent is connected right now. `status` alone can't say: `error`
+    /// covers both a connected agent with a problem and a revoked one.
+    #[serde(default)]
+    pub connected: bool,
 }
 
 // ---- WebSocket task protocol ----

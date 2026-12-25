@@ -659,6 +659,7 @@ pub async fn list_agents(
                     enrolled_at,
                     last_seen,
                     os,
+                    connected: live.contains_key(&id),
                 }
             })
             .collect(),

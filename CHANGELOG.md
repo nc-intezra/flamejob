@@ -6,9 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-No migration. The agents do not need upgrading for these.
+**Migration 0019.** The agents do not need upgrading for these.
 
 ### Added
+- **A preview of the 3.0 interface**, at `/next/` when `[web].next_ui = true` (off by
+  default; the dashboard at `/` is unchanged). It is a redesign, not a skin: jobs
+  grouped by what needs attention, a three-step way to start one, every v2.7 job
+  action, results with search and export, machines with their GPUs and pools, and
+  directory groups with their role, pools and share in one place. Each role sees only
+  what it can use. It follows `GET /events` and works from the keyboard and on narrow
+  screens, in light or dark.
+- With `next_ui` on, the API is also served under `/api` on the dashboard's address, so
+  the new interface needs no CORS and no second certificate. `/metrics` and the agent
+  endpoints stay on the API port.
+- `GET /auth/me` returns `capabilities`, what the user's roles allow; `GET /agents`
+  returns `connected`; lineage entries return `mask`.
+- `clear_ca_bundle` on `PUT /admin/directory/config` removes the stored CA bundle.
 - **Every hashcat hash type in the submit form.** The list of 16 types plus
   "Other" is now a search box over all 473 types of hashcat 6.2.6, by name or
   number. A number that isn't listed still works. `GET /hash-types` returns the
@@ -48,6 +61,19 @@ No migration. The agents do not need upgrading for these.
   out of view.
 
 ### Fixed
+- Pausing, resuming or cancelling a job clears a pending **preempt → requeue**. Before,
+  the scheduler could start a job again after someone paused it by hand.
+- **Saving the directory settings no longer deletes the stored CA bundle.** The
+  dashboard has no field for it and sent it empty, so any save from the dashboard
+  removed a bundle set through the API, and LDAPS to a domain controller with a
+  private CA stopped working. An omitted or blank `ca_bundle_pem` now keeps it, like
+  the bind password. If you saved the directory settings in the dashboard, check
+  `has_ca_bundle` in `GET /admin/directory/config`.
+- **A job's progress and time left are now for the whole job.** They were worked out
+  from the chunks handed out so far, so a job could show 100% with most of the search
+  still to do, and "soon" as its time left. The same figure guards **preempt →
+  requeue**, which could refuse a job that had barely started as "near completion".
+  Jobs already running during the upgrade keep the old figure until they start again.
 - AES Kerberos tickets (`$krb5tgs$17$`, `$18$`) were detected as 13100, the RC4
   type. They are now 19600 and 19700.
 - **Running a full-custom job again with changes ran the original command.** A new

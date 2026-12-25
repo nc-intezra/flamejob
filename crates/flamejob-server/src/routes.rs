@@ -46,20 +46,35 @@ use crate::auth::{self, AuthUser};
 use crate::error::AppError;
 use crate::state::AppState;
 
+/// The API on its own listener, with CORS for a dashboard on another origin.
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(&state);
+    api_router(state.clone())
+        .merge(
+            Router::new()
+                .route("/metrics", get(metrics))
+                .route("/openapi.json", get(openapi))
+                .route("/agent/enroll", post(crate::agent::enroll))
+                .route("/agent/stream", get(crate::agent::agent_stream))
+                .route("/agent/files/:id", get(crate::agent::download_file))
+                .with_state(state),
+        )
+        .layer(cors)
+}
+
+/// The API as browsers and API clients use it, without CORS: also mounted under
+/// `/api` on the web listener, where the page that calls it is on the same origin.
+/// `/metrics` (no sign-in) and the agent endpoints stay on the API listener only, so
+/// a firewall rule for that port still covers them.
+pub fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
         .route("/docs", get(api_docs))
         .route("/docs/rapidoc.js", get(rapidoc_js))
         .route("/devices", get(list_devices))
         .route("/devices/:name/history", get(device_history))
         .route("/agents", get(crate::agent::list_agents))
         .route("/agents/:id", delete(delete_agent))
-        .route("/agent/enroll", post(crate::agent::enroll))
-        .route("/agent/stream", get(crate::agent::agent_stream))
-        .route("/agent/files/:id", get(crate::agent::download_file))
         .route("/admin/agent-claims", post(crate::agent::create_claim))
         .route(
             "/admin/site-settings",
@@ -117,7 +132,6 @@ pub fn router(state: AppState) -> Router {
             "/admin/pools/:id/members/:agent_id",
             delete(crate::pools::remove_pool_member),
         )
-        .route("/openapi.json", get(openapi))
         .route("/auth/login", post(login))
         .route("/auth/me", get(me))
         .route("/auth/api-keys", get(list_api_keys).post(create_api_key))
@@ -160,7 +174,6 @@ pub fn router(state: AppState) -> Router {
         .route("/files/:id", delete(delete_file))
         .route("/events", get(events))
         .route("/admin/users", post(create_user))
-        .layer(cors)
         .with_state(state)
 }
 
@@ -285,6 +298,7 @@ async fn me(auth: AuthUser) -> Json<MeResponse> {
     Json(MeResponse {
         id: auth.id,
         username: auth.username,
+        capabilities: flamejob_core::capabilities_of(&auth.roles),
         roles: auth.roles,
     })
 }
@@ -1101,6 +1115,7 @@ async fn job_lineage(
                 name: name.clone(),
                 attack_mode: *am,
                 config_summary,
+                mask: cfg.mask,
                 rule_file_ids: cfg.rule_file_ids,
                 searched_keyspace: searched,
                 parent_job_id: *parent,
@@ -1143,6 +1158,7 @@ async fn job_lineage(
                 name,
                 attack_mode: am,
                 config_summary,
+                mask: cfg.as_ref().and_then(|c| c.mask.clone()),
                 rule_file_ids: cfg.map(|c| c.rule_file_ids).unwrap_or_default(),
                 searched_keyspace,
                 parent_job_id: parent,
@@ -1844,12 +1860,17 @@ async fn set_job_state(
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "queued".into());
     // Leaving the running state: drop the stale ETA so a paused/cancelled/
-    // re-queued job doesn't keep showing a now-past completion estimate.
-    sqlx::query("UPDATE jobs SET state = $1::job_state, est_completion = NULL WHERE id = $2")
-        .bind(to_str)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    // re-queued job doesn't keep showing a now-past completion estimate. Drop a
+    // pending "requeued" preemption too: it no longer applies, and a job paused by
+    // hand with the marker still set would be started again by the scheduler.
+    sqlx::query(
+        "UPDATE jobs SET state = $1::job_state, est_completion = NULL, \
+         preempt_state = NULL, resume_after = NULL WHERE id = $2",
+    )
+    .bind(to_str)
+    .bind(id)
+    .execute(&state.db)
+    .await?;
     state.publish(Event::JobUpdated {
         job_id: id,
         state: to,
@@ -2748,11 +2769,16 @@ fn type_name(hash_type: Option<i32>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `progress` is the share of the WHOLE search that is done. Dividing by the chunks
+/// alone would show 100% whenever machines finish what they were handed, because
+/// chunks are created on demand. A completed job found everything, so nothing is left.
 const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text AS state, j.priority, j.created_at, \
     j.est_completion, \
-    COALESCE((SELECT SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
+    CASE WHEN j.state='completed' THEN 1 ELSE COALESCE((SELECT LEAST(1, \
+        SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
         ELSE t.progress*GREATEST(t.keyspace_len,1)::float8 END) \
-        / NULLIF(SUM(GREATEST(t.keyspace_len,1)),0) FROM tasks t WHERE t.job_id=j.id),0)::float8 AS progress, \
+        / GREATEST(SUM(GREATEST(t.keyspace_len,1)), j.total_keyspace, 1)) \
+        FROM tasks t WHERE t.job_id=j.id),0) END::float8 AS progress, \
     COALESCE((SELECT SUM(speed) FROM tasks t WHERE t.job_id=j.id AND t.state='running'),0)::int8 AS speed, \
     h.cracked, h.total, j.pinned_agent_id, ap.name AS pinned_agent, j.priority_override, \
     j.preempt_state, j.parent_job_id, h.hash_type \
