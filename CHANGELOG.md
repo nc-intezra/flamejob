@@ -17,8 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   what it can use. It follows `GET /events` and works from the keyboard and on narrow
   screens, in light or dark.
 - With `next_ui` on, the API is also served under `/api` on the dashboard's address, so
-  the new interface needs no CORS and no second certificate.
-- `GET /auth/me` returns `capabilities`, what the user's roles allow.
+  the new interface needs no CORS and no second certificate. `/metrics` and the agent
+  endpoints stay on the API port.
+- `GET /auth/me` returns `capabilities`, what the user's roles allow; `GET /agents`
+  returns `connected`; lineage entries return `mask`.
 - `clear_ca_bundle` on `PUT /admin/directory/config` removes the stored CA bundle.
 - **Every hashcat hash type in the submit form.** The list of 16 types plus
   "Other" is now a search box over all 473 types of hashcat 6.2.6, by name or
@@ -59,6 +61,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out of view.
 
 ### Fixed
+- Pausing, resuming or cancelling a job clears a pending **preempt → requeue**. Before,
+  the scheduler could start a job again after someone paused it by hand.
 - **Saving the directory settings no longer deletes the stored CA bundle.** The
   dashboard has no field for it and sent it empty, so any save from the dashboard
   removed a bundle set through the API, and LDAPS to a domain controller with a
