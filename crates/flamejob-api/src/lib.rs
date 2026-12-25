@@ -548,8 +548,12 @@ pub struct DirectoryConfigUpdate {
     pub clear_bind_password: bool,
     pub user_filter: String,
     pub login_attributes: Vec<String>,
+    /// CA certificates (PEM) to trust. Blank/omitted keeps the stored bundle; set
+    /// `clear_ca_bundle` to remove it.
     #[serde(default)]
     pub ca_bundle_pem: Option<String>,
+    #[serde(default)]
+    pub clear_ca_bundle: bool,
     pub verify_hostname: bool,
     pub allow_insecure_tls: bool,
     pub plaintext_ack: bool,

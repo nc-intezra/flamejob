@@ -169,7 +169,8 @@ pub async fn put_directory_config(
     let saved = sqlx::query(
         "UPDATE directory_config SET transport=$1, discovery=$2, domain=$3, servers=$4, \
          use_global_catalog=$5, base_dn=$6, bind_dn=$7, bind_password_enc=$8, user_filter=$9, \
-         login_attributes=$10, ca_bundle_pem=$11, verify_hostname=$12, allow_insecure_tls=$13, \
+         login_attributes=$10, \
+         ca_bundle_pem=CASE WHEN $22 THEN NULL ELSE COALESCE($11, ca_bundle_pem) END, verify_hostname=$12, allow_insecure_tls=$13, \
          plaintext_ack=$14, group_source=$15, cache_ttl_secs=$16, on_directory_down=$17, \
          default_role=$18::role, jwt_ttl_hours=$19, updated_by=$20, updated_at=now(), \
          version = version + 1 WHERE id=1 AND version=$21",
@@ -184,7 +185,14 @@ pub async fn put_directory_config(
     .bind(&pw_enc)
     .bind(&body.user_filter)
     .bind(&body.login_attributes)
-    .bind(&body.ca_bundle_pem)
+    // Blank keeps the stored bundle, as for the password: a client that only
+    // knows `has_ca_bundle` would otherwise wipe it on every save.
+    .bind(
+        body.ca_bundle_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )
     .bind(body.verify_hostname)
     .bind(body.allow_insecure_tls)
     .bind(body.plaintext_ack)
@@ -195,6 +203,7 @@ pub async fn put_directory_config(
     .bind(body.jwt_ttl_hours)
     .bind(auth.id)
     .bind(meta.version)
+    .bind(body.clear_ca_bundle)
     .execute(&state.db)
     .await?;
     if saved.rows_affected() == 0 {
