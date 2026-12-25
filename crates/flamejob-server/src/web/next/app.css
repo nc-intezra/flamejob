@@ -4,12 +4,23 @@
 @font-face { font-family: "fj-wordmark"; src: url("./fonts/wordmark.woff2") format("woff2"); font-display: block; }
 
 /* Pearl by day, midnight candy blue by night. The flame colors appear only
-   where the fleet is working; candy red marks the one main action on a screen. */
+   where the fleet is working; candy red marks the one main action on a screen.
+
+   Two groups of tokens. The first is the look (light or dark). The second, the
+   signal colors, carries meaning: running, finished, warning, failed. To add a
+   color-vision mode, add its id to VISIONS in lib/look.js and two blocks here that
+   set only the signal tokens:
+     :root[data-vision="ID"] { ... }
+     :root[data-look="dark"][data-vision="ID"] { ... }
+   Rules below use tokens, never plain colors (a test checks this), and every signal
+   also has a word, a number or a shape, so no meaning rests on color alone. */
 :root {
   color-scheme: light;
   --ground: #eef0f4; --surface: #ffffff; --sunk: #f5f6f9; --line: #d5d9e2; --line-strong: #858da0;
   --ink: #1b2140; --soft: #535b74; --candy: #b01030; --candy-deep: #8d0a25; --on-candy: #ffffff;
-  --gold: #b98a1e; --good: #17693f; --bad: #b01030; --bad-wash: #fbecee; --warn: #7d5300; --warn-wash: #fbf2dc; --sel: #e4e8f4; --focus: #2b4bc4;
+  --sel: #e4e8f4; --focus: #2b4bc4; --mark: #e2b33c; --focus-on-dark: #a9b9ff; --night: #1b2140;
+  --good: #17693f; --bad: #b01030; --bad-wash: #fbecee; --warn: #7d5300; --warn-wash: #fbf2dc;
+  --run: #ff8a1f; --run-edge: #c2410c; --flame-1: #ffd23f; --flame-2: #ffa62b; --flame-3: #f4581a; --gold: #b98a1e;
   --rail: #1b2140; --rail-ink: #dfe4f5; --rail-soft: #a5aecb; --rail-on: #2c3562;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
@@ -17,7 +28,8 @@
   color-scheme: dark;
   --ground: #161b34; --surface: #1f2645; --sunk: #1a2039; --line: #343d66; --line-strong: #7f8ab5;
   --ink: #eef0fa; --soft: #b0b8d6; --candy: #d5284a; --candy-deep: #b51a3a; --on-candy: #ffffff;
-  --gold: #e2b33c; --good: #6fd69b; --bad: #ff97a8; --bad-wash: #43213a; --warn: #f0c45c; --warn-wash: #3a3440; --sel: #2c3562; --focus: #a9b9ff;
+  --sel: #2c3562; --focus: #a9b9ff;
+  --good: #6fd69b; --bad: #ff97a8; --bad-wash: #43213a; --warn: #f0c45c; --warn-wash: #3a3440; --gold: #e2b33c;
   --rail: #10142a;
 }
 * { box-sizing: border-box; }
@@ -44,13 +56,13 @@ small { font-size: 14px; }
 /* shell */
 .shell { display: grid; grid-template-columns: 204px minmax(0, 1fr); height: 100%; }
 .rail { background: var(--rail); color: var(--rail-ink); display: flex; flex-direction: column; padding: 20px 12px 12px; overflow-y: auto; }
-.wordmark { font: 400 34px/1 "fj-wordmark", serif; color: #fff; text-decoration: none; padding: 0 8px 4px; margin-bottom: 18px; border-radius: 4px; }
+.wordmark { font: 400 34px/1 "fj-wordmark", serif; color: var(--on-candy); text-decoration: none; padding: 0 8px 4px; margin-bottom: 18px; border-radius: 4px; }
 .rail .btn-primary { margin-bottom: 18px; justify-content: center; }
 .rail nav { display: grid; gap: 2px; }
 .rail nav a { display: flex; gap: 12px; align-items: center; padding: 9px 10px; color: var(--rail-ink); text-decoration: none; border-radius: 6px; }
 .rail nav a:hover { background: color-mix(in srgb, var(--rail-on) 60%, transparent); }
-.rail nav a[aria-current] { background: var(--rail-on); color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 #e2b33c; }
-.rail :focus-visible, .signin :focus-visible { outline-color: #a9b9ff; }
+.rail nav a[aria-current] { background: var(--rail-on); color: var(--on-candy); font-weight: 600; box-shadow: inset 3px 0 0 var(--mark); }
+.rail :focus-visible, .signin :focus-visible { outline-color: var(--focus-on-dark); }
 .rail .count { margin-left: auto; font-weight: 500; color: var(--rail-soft); }
 .rail-foot { margin-top: auto; padding: 16px 10px 4px; display: grid; gap: 2px; font-size: 14px; color: var(--rail-soft); }
 .rail-foot strong { color: var(--rail-ink); font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
@@ -132,16 +144,16 @@ legend { padding: 0; margin-bottom: 8px; }
 /* state + flame */
 .state { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; white-space: nowrap; }
 .state::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--soft); }
-.state-run::before { background: #ff8a1f; border-color: #c2410c; }
+.state-run::before { background: var(--run); border-color: var(--run-edge); outline: 2px solid color-mix(in srgb, var(--run) 40%, transparent); }
 .state-good { color: var(--good); } .state-good::before { background: var(--good); border-color: var(--good); }
 .state-bad { color: var(--bad); } .state-bad::before { background: var(--bad); border-color: var(--bad); border-radius: 1px; rotate: 45deg; }
-.state-done::before { background: var(--soft); }
+.state-done::before { background: var(--soft); border-radius: 1px; }
 .flame { height: 16px; background: var(--sunk); box-shadow: inset 0 0 0 1px var(--line); border-radius: 2px; overflow: hidden; }
 .flame-fill { height: 100%; display: flex; justify-content: flex-end; overflow: hidden; transition: width .6s ease-out; }
 .flame-body { flex: 1 1 0; min-width: 0; background: var(--line-strong); }
-.is-lit .flame-body { background: linear-gradient(90deg, #ffd23f, #ffa62b 45%, #f4581a); border: solid var(--gold); border-width: 1px 0; }
+.is-lit .flame-body { background: linear-gradient(90deg, var(--flame-1), var(--flame-2) 45%, var(--flame-3)); border: solid var(--gold); border-width: 1px 0; }
 .flame-tip { flex: 0 0 64px; width: 64px; height: 16px; margin-left: -1px; }
-.flame-paint { fill: #f4581a; }
+.flame-paint { fill: var(--flame-3); }
 .flame-stripe { fill: none; stroke: var(--gold); stroke-width: 1.2; }
 
 /* jobs */
@@ -218,7 +230,7 @@ td.mono, td .mono { overflow-wrap: anywhere; }
 .machine-head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
 .machine-head .grow { flex: 1; min-width: 160px; }
 .gpus { display: grid; gap: 6px; }
-.gpu { display: grid; grid-template-columns: minmax(130px, 1.2fr) 76px minmax(90px, 1fr) minmax(90px, auto); gap: 16px; align-items: center; }
+.gpu { display: grid; grid-template-columns: minmax(130px, 1.2fr) 112px minmax(90px, 1fr) minmax(90px, auto); gap: 16px; align-items: center; }
 .gpu-temp { font-weight: 600; } .gpu-temp.is-warm { color: var(--warn); } .gpu-temp.is-hot { color: var(--bad); }
 .meter { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; } .meter > div { height: 100%; background: var(--soft); }
 
@@ -233,8 +245,8 @@ td.mono, td .mono { overflow-wrap: anywhere; }
 .secret code { font-size: 16px; overflow-wrap: anywhere; user-select: all; }
 
 /* sign in */
-.signin { min-height: 100%; display: grid; place-items: center; background: #1b2140; padding: 24px; }
-.signin form { width: min(380px, 100%); display: grid; gap: 16px; background: var(--surface); padding: 32px; border-radius: 10px; box-shadow: 0 0 0 1px #e2b33c, 0 0 0 5px #1b2140, 0 0 0 6px #e2b33c; }
+.signin { min-height: 100%; display: grid; place-items: center; background: var(--night); padding: 24px; }
+.signin form { width: min(380px, 100%); display: grid; gap: 16px; background: var(--surface); padding: 32px; border-radius: 10px; box-shadow: 0 0 0 1px var(--mark), 0 0 0 5px var(--night), 0 0 0 6px var(--mark); }
 .signin .mark { font: 400 58px/1 "fj-wordmark", serif; color: var(--ink); text-align: center; }
 .signin .btn { justify-content: center; }
 
@@ -248,7 +260,7 @@ td.mono, td .mono { overflow-wrap: anywhere; }
   .rail { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 10px 12px; }
   .wordmark { margin: 0; font-size: 28px; } .rail .btn-primary { margin: 0 0 0 auto; }
   .rail nav { order: 3; width: 100%; display: flex; overflow-x: auto; } .rail nav a { padding: 7px 10px; gap: 6px; }
-  .rail nav a[aria-current] { box-shadow: inset 0 -3px 0 #e2b33c; } .rail nav .icon { display: none; }
+  .rail nav a[aria-current] { box-shadow: inset 0 -3px 0 var(--mark); } .rail nav .icon { display: none; }
   .rail-foot { margin: 0; padding: 0; } .rail-foot > :not(button) { display: none; }
   .page, .detail { padding: 20px 16px 48px; }
   .job { grid-template-columns: minmax(0, 1fr) auto; } .job-mid { grid-column: 1 / -1; grid-row: 2; }

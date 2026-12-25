@@ -2,16 +2,17 @@
 import { html, useState, useSession, useAction, Button, Check, Choices, Confirm, Copy, Field, Loaded, Note, Page, Problem, Section, toast } from "../lib/ui.js";
 import { useLive, refresh } from "../lib/live.js";
 import { api } from "../lib/api.js";
-import { lookChoice, setLook } from "../lib/look.js";
+import { look, vision, VISIONS } from "../lib/look.js";
 import { href } from "../lib/router.js";
 import { ago, date, day } from "../lib/format.js";
 import { Directory, Groups } from "./settings-directory.js";
 
 function Yours() {
-  const [look, setLookState] = useState(lookChoice());
-  const pick = (v) => { setLook(v); setLookState(v); };
-  return html`<${Section} title="Appearance"><${Choices} legend="Colors" value=${look} onChange=${pick} options=${[
-      { value: "system", title: "Same as this device" }, { value: "light", title: "Light" }, { value: "dark", title: "Dark" }]} /><//>
+  const [, redraw] = useState(0);
+  const pick = (setting) => (v) => { setting.set(v); redraw((n) => n + 1); };
+  return html`<${Section} title="Appearance"><div class="stack"><${Choices} legend="Light or dark" value=${look.get()} onChange=${pick(look)} options=${[
+      { value: "system", title: "Same as this device" }, { value: "light", title: "Light" }, { value: "dark", title: "Dark" }]} />
+      ${VISIONS.length > 1 && html`<${Choices} legend="Status colors" value=${vision.get()} onChange=${pick(vision)} options=${VISIONS.map((v) => ({ value: v.id, title: v.name, text: v.text }))} />`}</div><//>
     <${Keys} />`;
 }
 

@@ -14,7 +14,7 @@ const split = (name) => { const i = name.indexOf("/"); return i < 0 ? [null, nam
 const Gpu = ({ d }) => {
   const t = d.temp, gpu = d.kind === "gpu" || t > 0;
   return html`<div class="gpu"><span>${split(d.name)[1]}</span>
-    <span class=${`gpu-temp ${t >= HOT ? "is-hot" : t >= WARM ? "is-warm" : ""}`}>${t > 0 ? `${t} °C` : ""}${t >= HOT ? html`<span class="sr">, too hot</span>` : ""}</span>
+    <span class=${`gpu-temp ${t >= HOT ? "is-hot" : t >= WARM ? "is-warm" : ""}`}>${t > 0 ? `${t} °C` : ""}${t >= WARM && html` <small>${t >= HOT ? "too hot" : "warm"}</small>`}</span>
     <span><span class="meter" role="meter" aria-label="Load" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${d.util} style=${{ display: "block" }}><div style=${{ width: `${d.util}%` }}></div></span><span class="soft"><small>${d.util}% load${gpu && d.fan > 0 ? `, fan ${d.fan}%` : ""}</small></span></span>
     <span class="right">${speed(d.hashrate)}</span></div>`;
 };

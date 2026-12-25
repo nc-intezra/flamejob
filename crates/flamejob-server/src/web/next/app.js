@@ -1,7 +1,7 @@
 import { html, render, useEffect, useMemo, useRef, useState, Session, Toasts, Button, Icon, Problem, LIVE } from "./lib/ui.js";
 import { api, hasToken, setToken, whenSignedOut } from "./lib/api.js";
 import { follow, forget, useLive } from "./lib/live.js";
-import { setLook } from "./lib/look.js";
+import { apply } from "./lib/look.js";
 import { go, href, useRoute } from "./lib/router.js";
 import { Login } from "./views/login.js";
 import { Jobs } from "./views/jobs.js";
@@ -11,7 +11,7 @@ import { Files, stopUploads } from "./views/files.js";
 import { Fleet } from "./views/fleet.js";
 import { Settings } from "./views/settings.js";
 
-setLook();
+apply();
 
 // Each destination appears only for people whose role can use it.
 const PLACES = [

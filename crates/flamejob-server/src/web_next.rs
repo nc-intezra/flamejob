@@ -204,6 +204,45 @@ mod tests {
         }
     }
 
+    /// Colors are tokens, so a color-vision mode can replace them all in one place,
+    /// and each mode listed in look.js has both of its palettes.
+    #[test]
+    fn colors_are_tokens_and_every_vision_mode_has_a_palette() {
+        let file = |p: &str| text(ASSETS.iter().find(|a| a.path == p).unwrap());
+        let css = file("app.css");
+        for (n, line) in css.lines().enumerate() {
+            if line.trim_start().starts_with("--") || line.trim_start().starts_with(":root") {
+                continue;
+            }
+            let hex = line.match_indices('#').any(|(i, _)| {
+                line[i + 1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_hexdigit)
+                    .count()
+                    >= 3
+            });
+            assert!(!hex, "app.css:{}: use a token: {line}", n + 1);
+        }
+        let look = file("lib/look.js");
+        let list = look.split("VISIONS = [").nth(1).unwrap();
+        let list = list.split("];").next().unwrap();
+        for id in list
+            .split("id: \"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap())
+        {
+            if id == "standard" {
+                continue;
+            }
+            for sel in [
+                format!(":root[data-vision=\"{id}\"] {{"),
+                format!(":root[data-look=\"dark\"][data-vision=\"{id}\"] {{"),
+            ] {
+                assert!(css.contains(&sel), "app.css has no {sel}");
+            }
+        }
+    }
+
     /// The vendored libraries are the reviewed copies.
     #[test]
     fn vendored_files_are_unchanged() {
