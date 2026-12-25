@@ -64,7 +64,8 @@ pub(crate) async fn overall_progress(state: &AppState, job: Uuid) -> f64 {
     sqlx::query_scalar(
         "SELECT COALESCE(SUM(CASE WHEN state='done' THEN GREATEST(keyspace_len,1)::float8 \
              ELSE progress*GREATEST(keyspace_len,1)::float8 END) \
-             / NULLIF(SUM(GREATEST(keyspace_len,1)),0), 0)::float8 \
+             / GREATEST(SUM(GREATEST(keyspace_len,1)), \
+                        (SELECT total_keyspace FROM jobs WHERE id = $1), 1), 0)::float8 \
          FROM tasks WHERE job_id = $1",
     )
     .bind(job)

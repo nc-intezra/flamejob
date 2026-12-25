@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-No migration. The agents do not need upgrading for these.
+**Migration 0019.** The agents do not need upgrading for these.
 
 ### Added
 - **Every hashcat hash type in the submit form.** The list of 16 types plus
@@ -48,6 +48,11 @@ No migration. The agents do not need upgrading for these.
   out of view.
 
 ### Fixed
+- **A job's progress and time left are now for the whole job.** They were worked out
+  from the chunks handed out so far, so a job could show 100% with most of the search
+  still to do, and "soon" as its time left. The same figure guards **preempt →
+  requeue**, which could refuse a job that had barely started as "near completion".
+  Jobs already running during the upgrade keep the old figure until they start again.
 - AES Kerberos tickets (`$krb5tgs$17$`, `$18$`) were detected as 13100, the RC4
   type. They are now 19600 and 19700.
 - **Running a full-custom job again with changes ran the original command.** A new
