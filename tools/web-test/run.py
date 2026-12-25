@@ -287,6 +287,69 @@ def api_key_is_shown_once_and_works(ui):
 
 
 @check
+def limited_keys_do_one_thing(ui):
+    def status_of(method, path, key):
+        try:
+            call(method, path, {} if method in ("POST", "PUT", "PATCH") else None, key)
+            return 200
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    page = ui(OPERATOR, "settings")
+    keys = {}
+    for scope, choice in (("status", "Only read job status"), ("results", "Only collect found passwords")):
+        page.get_by_label("What is it for?").fill(f"{scope}-{RUN}")
+        page.get_by_text(choice).click()
+        page.get_by_role("button", name="Create key").click()
+        keys[scope] = page.locator(".secret code").inner_text()
+        page.get_by_role("button", name="I have saved it").click()
+        expect(page.get_by_role("row").filter(has_text=f"{scope}-{RUN}")).to_contain_text("only")
+    # Every documented route refuses them, except the one each is for.
+    doc = call("GET", "/openapi.json")
+    open_to_all = {"/auth/login", "/healthz", "/agent/enroll"}
+    own = {"status": "/status/jobs", "results": "/results/feed"}
+    tried = 0
+    for path, methods in doc["paths"].items():
+        for method in methods:
+            if method not in ("get", "post", "put", "patch", "delete") or path in open_to_all:
+                continue
+            for scope, key in keys.items():
+                if path == own[scope]:
+                    continue
+                url = path.replace("{name}", "x").replace("{", "").replace("}", "")
+                url = "/".join("00000000-0000-0000-0000-000000000000" if part in ("id", "agent_id") else part for part in url.split("/"))
+                code = status_of(method.upper(), url, key)
+                assert code == 403, f"a {scope} key got {code} from {method.upper()} {path}"
+                tried += 1
+    assert tried > 80, tried
+    names = {j["name"] for j in call("GET", "/status/jobs?limit=100", token=keys["status"])}
+    assert f"Pins {RUN}" in names and f"Tick {RUN}" not in names, "a sensitive hashlist's job must be left out"
+    assert status_of("GET", "/status/jobs?include_sensitive=true", keys["status"]) == 403
+    assert f"Tick {RUN}" in {j["name"] for j in call("GET", "/status/jobs?limit=100&include_sensitive=true", token=token(OPERATOR))}
+    raw = json.dumps(call("GET", "/status/jobs?limit=100", token=keys["status"]))
+    assert "hash_" not in raw and '"summary"' in raw
+
+
+@check
+def results_feed_returns_each_password_once(ui):
+    t = token(OPERATOR)
+    seen, cursor = [], ""
+    while True:
+        page = call("GET", f"/results/feed?limit=3&include_sensitive=true&cursor={cursor}", token=t)
+        seen += page["items"]
+        cursor = page["next_cursor"] or ""
+        if not page["has_more"]:
+            break
+    assert len({x["id"] for x in seen}) == len(seen)
+    assert [x["found_at"] for x in seen] == sorted(x["found_at"] for x in seen)
+    if A.agents:
+        assert len(seen) == sum(h["cracked"] for h in call("GET", "/hashlists", token=t))
+        assert any(x["password"] == XSS + RUN for x in seen)
+    plain = call("GET", "/results/feed?limit=10000", token=t)["items"]
+    assert not any(x["sensitive"] for x in plain)
+
+
+@check
 def account_with_a_role(ui):
     page = ui(ADMIN, "settings/accounts")
     expect(page.get_by_label("Superadmin")).to_have_count(0)

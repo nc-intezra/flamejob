@@ -173,6 +173,8 @@ pub fn api_router(state: AppState) -> Router {
         .route("/cloud/status", get(cloud_status))
         .route("/files/:id", delete(delete_file))
         .route("/events", get(events))
+        .route("/status/jobs", get(crate::integrations::job_status))
+        .route("/results/feed", get(crate::integrations::results_feed))
         .route("/admin/users", post(create_user))
         .with_state(state)
 }
@@ -337,15 +339,22 @@ async fn create_api_key(
     let days = body.expires_in_days.unwrap_or(365);
     let expires_at = (days > 0).then(|| Utc::now() + chrono::Duration::days(days));
     let (secret, prefix, hash) = generate_api_key();
+    if body.scope == KeyScope::Results {
+        // A key can't do more than its owner, so one that could never work is a mistake.
+        auth.require(Capability::ViewPlaintext)?;
+    }
+    let scope = auth::scope_name(body.scope);
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO api_keys (user_id, name, prefix, key_hash, expires_at) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO api_keys (user_id, name, prefix, key_hash, expires_at, scope, include_sensitive) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(auth.id)
     .bind(name)
     .bind(&prefix)
     .bind(&hash)
     .bind(expires_at)
+    .bind(scope)
+    .bind(body.include_sensitive && body.scope != KeyScope::Full)
     .fetch_one(&state.db)
     .await?;
     Ok(Json(ApiKeyCreated {
@@ -376,9 +385,12 @@ async fn list_api_keys(
         Option<chrono::DateTime<Utc>>,
         Option<chrono::DateTime<Utc>>,
         bool,
+        String,
+        bool,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, name, prefix, created_at, expires_at, last_used_at, revoked \
+        "SELECT id, name, prefix, created_at, expires_at, last_used_at, revoked, \
+                scope, include_sensitive \
          FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC",
     )
     .bind(auth.id)
@@ -386,17 +398,17 @@ async fn list_api_keys(
     .await?;
     Ok(Json(
         rows.into_iter()
-            .map(
-                |(id, name, prefix, created_at, expires_at, last_used_at, revoked)| ApiKeyView {
-                    id,
-                    name,
-                    prefix,
-                    created_at,
-                    expires_at,
-                    last_used_at,
-                    revoked,
-                },
-            )
+            .map(|r| ApiKeyView {
+                id: r.0,
+                name: r.1,
+                prefix: r.2,
+                created_at: r.3,
+                expires_at: r.4,
+                last_used_at: r.5,
+                revoked: r.6,
+                scope: auth::parse_scope(&r.7).unwrap_or_default(),
+                include_sensitive: r.8,
+            })
             .collect(),
     ))
 }
@@ -702,6 +714,9 @@ async fn submit_job_core(
         pinned_agent: None,
         running_agents: Vec::new(),
         parent_job_id: parent_id,
+        owner: Some(auth.username.clone()),
+        started_at: None,
+        finished_at: None,
     };
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -1504,12 +1519,14 @@ async fn list_job_history(
     auth.require(Capability::ViewJobs)?;
     let rows: Vec<JobHistAgg> = sqlx::query_as(
         "SELECT j.id, j.name, j.hashlist_id, j.state::text, h.cracked, h.total, \
-                j.created_at, j.finished_at, false AS archived, h.hash_type \
+                j.created_at, j.finished_at, false AS archived, h.hash_type, \
+                (SELECT username FROM users WHERE id = j.owner_user_id) AS owner \
            FROM jobs j JOIN hashlists h ON h.id = j.hashlist_id \
           WHERE j.state IN ('completed','exhausted','cancelled','error') \
          UNION ALL \
          SELECT a.id, a.name, a.hashlist_id, a.state::text, h.cracked, h.total, \
-                a.created_at, a.finished_at, true AS archived, h.hash_type \
+                a.created_at, a.finished_at, true AS archived, h.hash_type, \
+                (SELECT username FROM users WHERE id = a.owner_user_id) \
            FROM job_history a JOIN hashlists h ON h.id = a.hashlist_id \
           WHERE a.id NOT IN (SELECT id FROM jobs) \
           ORDER BY finished_at DESC NULLS LAST, created_at DESC",
@@ -1530,6 +1547,7 @@ async fn list_job_history(
             created_at: r.6,
             finished_at: r.7,
             archived: r.8,
+            owner: r.10,
         })
         .collect();
     Ok(Json(out))
@@ -1546,6 +1564,7 @@ type JobHistAgg = (
     Option<chrono::DateTime<chrono::Utc>>,
     bool,
     i32,
+    Option<String>,
 );
 
 #[utoipa::path(
@@ -2758,7 +2777,7 @@ fn parse_role(s: &str) -> Option<flamejob_core::Role> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
 }
 
-fn parse_job_state(s: &str) -> JobState {
+pub(crate) fn parse_job_state(s: &str) -> JobState {
     serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(JobState::Queued)
 }
 
@@ -2769,21 +2788,29 @@ fn type_name(hash_type: Option<i32>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `progress` is the share of the WHOLE search that is done. Dividing by the chunks
-/// alone would show 100% whenever machines finish what they were handed, because
-/// chunks are created on demand. A completed job found everything, so nothing is left.
-const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text AS state, j.priority, j.created_at, \
-    j.est_completion, \
-    CASE WHEN j.state='completed' THEN 1 ELSE COALESCE((SELECT LEAST(1, \
+/// The share of a job's WHOLE search that is done (`j` is the `jobs` row). Dividing
+/// by the chunks alone would show 100% whenever machines finish what they were
+/// handed, because chunks are created on demand. A completed job found everything,
+/// so nothing is left.
+macro_rules! progress_sql {
+    () => {
+        "CASE WHEN j.state='completed' THEN 1 ELSE COALESCE((SELECT LEAST(1, \
         SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
         ELSE t.progress*GREATEST(t.keyspace_len,1)::float8 END) \
         / GREATEST(SUM(GREATEST(t.keyspace_len,1)), j.total_keyspace, 1)) \
-        FROM tasks t WHERE t.job_id=j.id),0) END::float8 AS progress, \
+        FROM tasks t WHERE t.job_id=j.id),0) END::float8"
+    };
+}
+pub(crate) const PROGRESS_SQL: &str = progress_sql!();
+
+const JOB_SELECT: &str = concat!("SELECT j.id, j.name, j.hashlist_id, j.state::text AS state, j.priority, j.created_at, \
+    j.est_completion, \
+    ", progress_sql!(), " AS progress, \
     COALESCE((SELECT SUM(speed) FROM tasks t WHERE t.job_id=j.id AND t.state='running'),0)::int8 AS speed, \
     h.cracked, h.total, j.pinned_agent_id, ap.name AS pinned_agent, j.priority_override, \
-    j.preempt_state, j.parent_job_id, h.hash_type \
-    FROM jobs j JOIN hashlists h ON h.id=j.hashlist_id \
-    LEFT JOIN agents ap ON ap.id=j.pinned_agent_id";
+    j.preempt_state, j.parent_job_id, h.hash_type, u.username AS owner, j.started_at, j.finished_at \
+    FROM jobs j LEFT JOIN users u ON u.id=j.owner_user_id JOIN hashlists h ON h.id=j.hashlist_id \
+    LEFT JOIN agents ap ON ap.id=j.pinned_agent_id");
 
 /// One `JOB_SELECT` row (matched by column name).
 #[derive(sqlx::FromRow)]
@@ -2804,6 +2831,9 @@ struct JobAgg {
     priority_override: Option<i32>,
     preempt_state: Option<String>,
     parent_job_id: Option<Uuid>,
+    owner: Option<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
     hash_type: i32,
 }
 
@@ -2829,6 +2859,9 @@ fn job_view(r: JobAgg) -> JobView {
         // Filled in by the handler from the live agent hub (see running_agents).
         running_agents: Vec::new(),
         parent_job_id: r.parent_job_id,
+        owner: r.owner,
+        started_at: r.started_at,
+        finished_at: r.finished_at,
     }
 }
 

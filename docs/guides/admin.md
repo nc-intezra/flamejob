@@ -4,7 +4,7 @@
 
 flamejob is a distributed hashcat job queue. A single control-plane service, `flamejobd`, holds the queue, splits each job across its keyspace, runs or dispatches the work, and exposes everything through one OpenAPI-described HTTP API. People reach it through a browser dashboard, the `fj` command-line client and a terminal dashboard (`flamejob-tui`); `fj-agent` worker nodes (Linux or Windows) let the control plane farm cracking out to a fleet of GPU machines.
 
-This guide is for the people who stand that system up and keep it running: the **superadmin** (the local break-glass account) and **admin** roles, plus anyone responsible for deployment, configuration, users, the directory, the agent fleet, cloud bursting and monitoring. Running and watching jobs day to day is covered in the **Operator Guide** and the **Viewer Guide**; transport TLS has its own guide (`docs/guides/tls.md`), as does the Windows worker (`docs/guides/windows-agent.md`).
+This guide is for the people who stand that system up and keep it running: the **superadmin** (the local break-glass account) and **admin** roles, plus anyone responsible for deployment, configuration, users, the directory, the agent fleet, cloud bursting and monitoring. Running and watching jobs day to day is covered in the **Operator Guide** and the **Viewer Guide**; transport TLS has its own guide (`docs/guides/tls.md`), as do the Windows worker (`docs/guides/windows-agent.md`) and connecting other systems such as chat assistants and Apache NiFi (`docs/guides/integrations.md`).
 
 It documents flamejob **2.7.4**. The main changes since the 1.x guides:
 

@@ -6,9 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Migration 0019.** The agents do not need upgrading for these.
+**Migrations 0019 and 0020.** The agents do not need upgrading for these.
 
 ### Added
+- **Limited API keys.** A key can be made for one purpose, so an integration holds no
+  more than it needs: `scope: "status"` reads job status and `scope: "results"`
+  collects found passwords. Every other route refuses them. Both leave out hashlists
+  marked sensitive unless the key was made with `include_sensitive`. Existing keys are
+  unchanged (`full`).
+- **`GET /status/jobs`**, for a chat assistant or bot: state, progress, time left and
+  counts, with a ready-made sentence. `owner=me`, `name=`, `unfinished=true`. Never
+  returns passwords, hashes, commands or file names.
+- **`GET /results/feed`**, for a data pipeline such as Apache NiFi: every found password
+  once, in the order they were found, a page at a time from a cursor. Each read is
+  audited as `results.export`. See `docs/guides/integrations.md`.
+- Jobs return `owner`, `started_at` and `finished_at`, and finished jobs `owner`. The
+  3.0 interface shows who started a job and can list only yours.
 - **A preview of the 3.0 interface**, at `/next/` when `[web].next_ui = true` (off by
   default; the dashboard at `/` is unchanged). It is a redesign, not a skin: jobs
   grouped by what needs attention, a three-step way to start one, every v2.7 job

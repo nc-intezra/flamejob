@@ -1,5 +1,5 @@
 // The queue: what needs a person first, then what is running, waiting and done.
-import { html, useState, useSession, Button, Confirm, Empty, Flame, Loaded, Page, Problem, State, toast } from "../lib/ui.js";
+import { html, useState, useSession, Button, Check, Confirm, Empty, Flame, Loaded, Page, Problem, State, toast } from "../lib/ui.js";
 import { useLive, refresh } from "../lib/live.js";
 import { api } from "../lib/api.js";
 import { go, href } from "../lib/router.js";
@@ -7,6 +7,7 @@ import { ago, hashType, left, list, num, percent, plural } from "../lib/format.j
 import { JobDetail } from "./job.js";
 
 const FINISHED = 12;
+let onlyMine = false; // kept while looking at other screens
 const inState = (...s) => (j) => s.includes(j.state);
 
 function headline(jobs) {
@@ -32,12 +33,12 @@ const Group = ({ title, jobs, selected }) => jobs.length > 0 && html`<section cl
   <ul class="rows">${jobs.map((j) => html`<${Row} key=${j.id} job=${j} current=${j.id === selected} />`)}</ul></section>`;
 
 export function Jobs({ route }) {
-  const { can } = useSession();
+  const { can, user } = useSession();
   const selected = route[0];
   const jobs = useLive("/jobs"), history = useLive("/jobs/history");
-  const [all, setAll] = useState(false), [find, setFind] = useState(""), [clearing, setClearing] = useState(false);
+  const [all, setAll] = useState(false), [find, setFind] = useState(""), [mine, setMine] = useState(onlyMine), [clearing, setClearing] = useState(false);
   const q = find.trim().toLowerCase();
-  const match = (j) => !q || j.name.toLowerCase().includes(q) || hashType(j).toLowerCase().includes(q);
+  const match = (j) => (!mine || j.owner === user) && (!q || j.name.toLowerCase().includes(q) || hashType(j).toLowerCase().includes(q));
 
   const body = html`<${Loaded} of=${jobs} what="jobs">${(now) => {
     const past = history.data || [];
@@ -49,6 +50,7 @@ export function Jobs({ route }) {
       <p>A job takes a list of password hashes and searches for the passwords behind them.</p>
       ${can("submit_jobs") ? html`<${Button} kind="primary" onClick=${() => go("new")}>Start the first job<//>` : html`<p>Jobs appear here when an operator starts one.</p>`}<//>`;
     return html`
+      ${can("submit_jobs") && (mine || [...now, ...past].some((j) => j.owner !== user)) && html`<div class="group"><${Check} label="Only my jobs" checked=${mine} onChange=${(on) => { onlyMine = on; setMine(on); }} /></div>`}
       ${(now.length + past.length > 8) && html`<div class="field group"><label class="sr" for="find-job">Find a job</label><input id="find-job" type="search" placeholder="Find a job by name or hash type" value=${find} onInput=${(e) => setFind(e.currentTarget.value)} /></div>`}
       <${Group} title="Needs a look" jobs=${failed.filter(match)} selected=${selected} />
       <${Group} title="Running" jobs=${now.filter(inState("running", "assigned", "paused")).filter(match)} selected=${selected} />
@@ -57,7 +59,7 @@ export function Jobs({ route }) {
       ${!all && !q && shown.length > FINISHED && html`<${Button} onClick=${() => setAll(true)}>Show all ${num(shown.length)} finished jobs<//>`}
       ${can("submit_jobs") && cleared > 0 && !q && html`<div class="group"><${Button} onClick=${() => setClearing(true)}>Archive ended jobs<//></div>`}
       <${Problem} error=${history.error} title="Could not load finished jobs" />
-      ${q && !now.some(match) && !past.some(match) && html`<p class="soft">No job matches “${find.trim()}”.</p>`}`;
+      ${(q || mine) && !now.some(match) && !past.some(match) && html`<p class="soft">${q ? `No job matches “${find.trim()}”.` : "You have not started any jobs."}</p>`}`;
   }}<//>`;
 
   return html`<div class=${`split ${selected ? "has-detail" : ""}`}>

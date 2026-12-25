@@ -65,6 +65,7 @@ function Overview({ job, archived }) {
     ${job.speed > 0 && job.state === "running" && html`<dt>Speed</dt><dd>${speed(job.speed)}</dd>`}
     ${job.pinned_agent && html`<dt>Only runs on</dt><dd>${job.pinned_agent}</dd>`}
     ${job.priority_override != null && html`<dt>Priority</dt><dd>${job.priority_override}, set by an admin</dd>`}
+    ${job.owner && html`<dt>Started by</dt><dd>${job.owner}</dd>`}
     <dt>Created</dt><dd>${date(job.created_at)}</dd>
     ${job.finished_at && html`<dt>Ended</dt><dd>${date(job.finished_at)}</dd>`}</dl>
     ${hl && (can("ingest")

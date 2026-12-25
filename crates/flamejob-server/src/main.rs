@@ -10,6 +10,7 @@ mod error;
 mod fairness;
 mod fill_plan;
 mod hcargs;
+mod integrations;
 mod metrics;
 mod openapi;
 mod optlock;

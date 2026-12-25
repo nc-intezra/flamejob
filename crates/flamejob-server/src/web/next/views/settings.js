@@ -16,21 +16,29 @@ function Yours() {
     <${Keys} />`;
 }
 
+const SCOPES = [
+  { value: "full", title: "Everything I can do", short: "Everything", text: "For the command line and your own scripts." },
+  { value: "status", title: "Only read job status", short: "Job status only", text: "For a chat assistant or bot that answers “how far along is my job?”. Never shows passwords or hashes." },
+  { value: "results", title: "Only collect found passwords", short: "Found passwords only", text: "For a data pipeline such as NiFi. It can't start jobs or change anything." },
+];
 function Keys() {
+  const { can } = useSession();
   const keys = useLive("/auth/api-keys");
-  const [name, setName] = useState(""), [days, setDays] = useState("365"), [made, setMade] = useState(null), [gone, setGone] = useState(null);
-  const act = useAction(async () => { setMade(await api.post("/auth/api-keys", { name: name.trim(), expires_in_days: Number(days) })); setName(""); refresh("/auth/api-keys"); });
+  const [name, setName] = useState(""), [days, setDays] = useState("365"), [scope, setScope] = useState("full"), [sensitive, setSensitive] = useState(false), [made, setMade] = useState(null), [gone, setGone] = useState(null);
+  const act = useAction(async () => { setMade(await api.post("/auth/api-keys", { name: name.trim(), expires_in_days: Number(days), scope, include_sensitive: scope !== "full" && sensitive })); setName(""); refresh("/auth/api-keys"); });
   const state = (k) => (k.revoked ? "Revoked" : k.expires_at && new Date(k.expires_at) < Date.now() ? "Expired" : k.expires_at ? `Until ${day(k.expires_at)}` : "Never expires");
-  return html`<${Section} title="API keys" intro="A key lets a script or the command line act as you, with your role."
+  return html`<${Section} title="API keys" intro="A key lets a program act as you. Give it only what it needs: it can never do more than your role allows."
       actions=${html`<a class="btn" href="/api/docs" target="_blank" rel="noopener">API reference</a>`}><div class="stack">
     <form class="fields" onSubmit=${(e) => { e.preventDefault(); act.run(); }}>
       <${Field} label="What is it for?"><input maxlength="64" placeholder="Laptop command line" value=${name} onInput=${(e) => setName(e.currentTarget.value)} /><//>
       <${Field} label="Works for"><select value=${days} onChange=${(e) => setDays(e.currentTarget.value)}><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="0">Always, until revoked</option></select><//>
+      <div class="is-full"><${Choices} legend="What may it do?" value=${scope} onChange=${setScope} options=${SCOPES.filter((s) => s.value !== "results" || can("view_plaintext")).map((s) => ({ ...s,
+        body: s.value !== "full" && html`<${Check} label="Include hashlists marked sensitive" hint=${s.value === "status" ? "Without this, their jobs are left out of every answer. Leave it off when the assistant uses an outside AI model." : "Without this, their passwords are left out."} checked=${sensitive} onChange=${setSensitive} />` }))} /></div>
       <div class="is-full"><${Button} type="submit" busy=${act.busy} disabled=${!name.trim()}>Create key<//></div></form>
     <${Problem} error=${act.error} />
     ${made && html`<div class="secret" role="status"><p><b>Copy the key for ${made.name} now.</b> It is not shown again.</p><code>${made.key}</code><div class="actions"><${Copy} text=${made.key} label="Copy key" /><${Button} onClick=${() => setMade(null)}>I have saved it<//></div></div>`}
-    <${Loaded} of=${keys} what="your keys">${(all) => (all.length ? html`<div class="table-wrap"><table><thead><tr><th>Key</th><th>Works</th><th>Last used</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
-      ${all.map((k) => html`<tr key=${k.id} class=${k.revoked ? "soft" : ""}><td>${k.name} <span class="mono soft">${k.prefix}…</span></td><td>${state(k)}</td><td>${ago(k.last_used_at)}</td>
+    <${Loaded} of=${keys} what="your keys">${(all) => (all.length ? html`<div class="table-wrap"><table><thead><tr><th>Key</th><th>May</th><th>Works</th><th>Last used</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
+      ${all.map((k) => html`<tr key=${k.id} class=${k.revoked ? "soft" : ""}><td>${k.name} <span class="mono soft">${k.prefix}…</span></td><td>${SCOPES.find((s) => s.value === k.scope)?.short || k.scope}${k.include_sensitive ? ", with sensitive" : ""}</td><td>${state(k)}</td><td>${ago(k.last_used_at)}</td>
         <td class="right">${!k.revoked && html`<${Button} kind="link" aria-label=${`Revoke ${k.name}`} onClick=${() => setGone(k)}>Revoke<//>`}</td></tr>`)}</tbody></table></div>` : html`<p class="soft">You have no keys.</p>`)}<//>
     ${gone && html`<${Confirm} title=${`Revoke ${gone.name}?`} action="Revoke key" onClose=${() => setGone(null)} run=${async () => { await api.del(`/auth/api-keys/${gone.id}`); toast(`Revoked ${gone.name}`); refresh("/auth/api-keys"); }}>
       <p>Anything using this key stops working straight away. This can't be undone.</p><//>`}</div><//>`;
