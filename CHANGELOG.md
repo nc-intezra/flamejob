@@ -6,22 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Minimum requirement: hashcat 8.1.0 on every machine that cracks.** Ubuntu's own
-packages (6.2.5, 6.2.6 and 7.1.2) are too old. Agents and local-runner servers
-check hashcat when they start and refuse to run without a complete 8.1.0 or newer.
-**Upgrade every agent together with the server:** the new server turns away agents
-that don't report their hashcat. See "Upgrade note". No migration.
-
-### Upgrade note
-1. Finish or pause running jobs.
-2. On each agent, install hashcat with `install-hashcat.sh` (in the release's
-   `flamejob-hashcat-8.1.0-offline.tar.gz`, and in `deploy/`), then the new
-   `fj-agent`. Check with `fj-agent check-hashcat`. Both work with the old server.
-3. Upgrade and restart the server, then start the agents.
-4. NVIDIA agents need driver 500 or newer, and CUDA Toolkit 12 or newer for full
-   speed. Ubuntu 22.04's own CUDA and PoCL packages are too old for hashcat 8.
-5. Move each agent's `flamejob.pot` aside. hashcat 8 writes some hashes, Wi-Fi among
-   them, differently, and a hash already in the potfile is not reported again.
+**Migration 0019.** The agents do not need upgrading for these.
 
 ### Added
 - **Four new attacks**, in the submit form, **Run again**, full commands, the API and
@@ -98,8 +83,11 @@ that don't report their hashcat. See "Upgrade note". No migration.
   out of view.
 
 ### Fixed
-- Two keyspace probes at once on one agent could fail with "Already an instance
-  running". Each now has its own session.
+- **A job's progress and time left are now for the whole job.** They were worked out
+  from the chunks handed out so far, so a job could show 100% with most of the search
+  still to do, and "soon" as its time left. The same figure guards **preempt →
+  requeue**, which could refuse a job that had barely started as "near completion".
+  Jobs already running during the upgrade keep the old figure until they start again.
 - AES Kerberos tickets (`$krb5tgs$17$`, `$18$`) were detected as 13100, the RC4
   type. They are now 19600 and 19700.
 - **Running a full-custom job again with changes ran the original command.** A new

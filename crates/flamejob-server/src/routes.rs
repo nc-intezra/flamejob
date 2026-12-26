@@ -2717,11 +2717,16 @@ fn type_name(hash_type: Option<i32>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `progress` is the share of the WHOLE search that is done. Dividing by the chunks
+/// alone would show 100% whenever machines finish what they were handed, because
+/// chunks are created on demand. A completed job found everything, so nothing is left.
 const JOB_SELECT: &str = "SELECT j.id, j.name, j.hashlist_id, j.state::text AS state, j.priority, j.created_at, \
     j.est_completion, \
-    COALESCE((SELECT SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
+    CASE WHEN j.state='completed' THEN 1 ELSE COALESCE((SELECT LEAST(1, \
+        SUM(CASE WHEN t.state='done' THEN GREATEST(t.keyspace_len,1)::float8 \
         ELSE t.progress*GREATEST(t.keyspace_len,1)::float8 END) \
-        / NULLIF(SUM(GREATEST(t.keyspace_len,1)),0) FROM tasks t WHERE t.job_id=j.id),0)::float8 AS progress, \
+        / GREATEST(SUM(GREATEST(t.keyspace_len,1)), j.total_keyspace, 1)) \
+        FROM tasks t WHERE t.job_id=j.id),0) END::float8 AS progress, \
     COALESCE((SELECT SUM(speed) FROM tasks t WHERE t.job_id=j.id AND t.state='running'),0)::int8 AS speed, \
     h.cracked, h.total, j.pinned_agent_id, ap.name AS pinned_agent, j.priority_override, \
     j.preempt_state, j.parent_job_id, h.hash_type \
