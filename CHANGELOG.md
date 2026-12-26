@@ -9,6 +9,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 **Migration 0019.** The agents do not need upgrading for these.
 
 ### Added
+- **Four new attacks**, in the submit form, **Run again**, full commands, the API and
+  `fj job submit`:
+  - **PCFG (`-a 4`)**: hashcat's trained model of real passwords makes the guesses,
+    likeliest first. No wordlist needed. A mask can limit it to one shape.
+  - **PRINCE (`-a 10`)**: joins words from one wordlist into longer passwords.
+  - **Word inside a mask (`-a 12`)**: `?d?w?d?d` puts the word anywhere in the mask;
+    `?q` adds a word from a second wordlist.
+  - **Token mask (`-a 13`)**: a mask whose `?1` and `?2` stand for whole lines of a
+    token file: words, emoji, non-Latin letters. Token files are uploaded as
+    wordlists, one token per line.
+- **`feed_args`** in the job config and `POST /jobs/{id}/rerun` (**Settings** in the
+  dashboard, `--setting` in `fj`) for the settings of `-a 4` and `-a 10`, such as
+  `pwmin=8` or a ruleset name. Names and values are checked against an allowlist;
+  settings that read files on the agent are refused.
+- **`deploy/install-hashcat.sh`** installs hashcat 8.1.0 on Ubuntu 22.04, 24.04 and
+  26.04, from an offline copy or a download. It accepts only the official release
+  (pinned SHA-256 and MD5, and a hash over its files if repacked), requires the four
+  attacks and a test crack to work for each flamejob account, and otherwise puts the
+  old hashcat back. `--bundle` makes an offline copy; `--check` tests an install.
+  Releases attach the bundle, and the server and agent packages include the script.
+- **`fj-agent check-hashcat`** says whether a hashcat can run everything flamejob
+  offers, and what is wrong if not.
+- `GET /agents` returns each connected agent's `hashcat_version`; the dashboard shows
+  it when you point at the agent's name.
+- `fj job submit --wordlist2`, for `-a 1`, `-a 12` and `-a 13`.
 - **Every hashcat hash type in the submit form.** The list of 16 types plus
   "Other" is now a search box over all 473 types of hashcat 6.2.6, by name or
   number. A number that isn't listed still works. `GET /hash-types` returns the
@@ -41,6 +66,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The new job would run without it, which used to happen silently.
 
 ### Changed
+- PCFG, PRINCE and token mask jobs run only on agents with the hashcat release that
+  sized the job, because their order of guesses can change between releases.
+- A PRINCE job on a fast hash with a large wordlist has no size hashcat can state for
+  the GPU. flamejob then builds the guesses on the CPU (`-S`): slower, but complete.
+- `-j`/`-k` are allowed with `-a 12`, `--increment` with `-a 13`, and custom charsets
+  with `-a 4`, `-a 12` and `-a 13`.
+- The Docker image defaults to `FJ_SCHEDULER__RUNNER=remote`; it has no hashcat, so its
+  local runner could never work.
+- An agent the server refuses now exits with an error, so systemd starts it again once
+  the cause is fixed.
 - The submit form no longer starts on MD5: a job needs a hash type that was
   detected or chosen (a full command's `-m` counts).
 - `PATCH /jobs/{id}`: `priority` is now optional; send `name`, `priority` or both.

@@ -89,7 +89,17 @@ ENV
     fi
 
     echo "flamejob-agent installed. Edit $CONF_DIR/agent.env (server URL + claim token),"
-    echo "ensure hashcat is installed on this host, then: systemctl start flamejob-agent"
+    # The agent refuses to start without a hashcat that can run every attack. Say so
+    # now; failing the package install would leave dpkg half configured.
+    HC=$(sed -n 's/^FJ_AGENT_HASHCAT=//p' "$CONF_DIR/agent.env" 2>/dev/null | tail -n 1)
+    if HC_VER=$("${HC:-/usr/bin/hashcat}" --version 2>/dev/null) &&
+       dpkg --compare-versions "${HC_VER#v}" ge 8.1.0; then
+      echo "hashcat ${HC_VER#v} found. Then: systemctl start flamejob-agent"
+    else
+      echo "NOT READY: flamejob needs hashcat 8.1.0 or newer; found: ${HC_VER:-none}." >&2
+      echo "  Install it:  sudo /usr/share/flamejob-agent/install-hashcat.sh" >&2
+      echo "  Then:        systemctl start flamejob-agent" >&2
+    fi
     ;;
   abort-upgrade|abort-remove|abort-deconfigure)
     ;;

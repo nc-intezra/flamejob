@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use flamejob_api::agent::{AgentMetric, AgentMsg, AgentTask, CrackedItem, ServerMsg};
-use flamejob_core::{DeviceSpeed, RunHandle, Runner, RunnerTask, TaskState};
-use flamejob_runner::LocalRunner;
+use flamejob_core::{AttackInputs, DeviceSpeed, RunHandle, Runner, RunnerTask, TaskState};
+use flamejob_runner::{verify_hashcat, LocalRunner};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
@@ -138,9 +138,32 @@ fn main() -> Result<()> {
         }
     }
 
+    // `check-hashcat [path]`: report whether hashcat can run every attack, and exit.
+    // Used by the package install and by hand after installing hashcat.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("check-hashcat") {
+        return check_hashcat(argv.get(1).cloned());
+    }
+
     init_console_logging();
     let args = Args::parse();
     build_runtime()?.block_on(run_agent(args))
+}
+
+fn check_hashcat(path: Option<String>) -> Result<()> {
+    let bin = path
+        .or_else(|| std::env::var("FJ_AGENT_HASHCAT").ok())
+        .unwrap_or_else(default_hashcat);
+    match build_runtime()?.block_on(verify_hashcat(&bin, &std::env::temp_dir())) {
+        Ok(v) => {
+            println!("ok: {bin} is hashcat {v} and can run every attack flamejob offers");
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("NOT USABLE: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Install the console tracing subscriber (used for a foreground run and for the
@@ -252,6 +275,11 @@ pub(crate) async fn run_agent(args: Args) -> Result<()> {
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
     let hashcat = args.hashcat.clone().unwrap_or_else(default_hashcat);
     ensure_data_dir(&data_dir)?;
+    // Before enrolling, so a refused install does not use up the claim token.
+    let hashcat_version = verify_hashcat(&hashcat, &data_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("this agent can't start: {e}"))?;
+    tracing::info!(%hashcat_version, "hashcat verified");
 
     // Build the shared TLS trust (native roots + optional --ca-bundle, or the
     // --insecure-tls escape hatch) before any control-plane call. Inert for a
@@ -270,7 +298,7 @@ pub(crate) async fn run_agent(args: Args) -> Result<()> {
     }
     let cert_pem = std::fs::read_to_string(&cert_path).context("read agent cert")?;
 
-    run(&args, data_dir, hashcat, cert_pem).await
+    run(&args, data_dir, hashcat, hashcat_version, cert_pem).await
 }
 
 /// Create the agent's data dir and the subdirs it writes into (`pki`, `jobs`,
@@ -367,7 +395,13 @@ async fn enroll(args: &Args, cert_path: &Path, key_path: &Path, pki_dir: &Path) 
 
 /// Connect the WebSocket task stream and service server messages. `data_dir`
 /// and `hashcat` are the resolved (platform-defaulted) values from [`run_agent`].
-async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) -> Result<()> {
+async fn run(
+    args: &Args,
+    data_dir: PathBuf,
+    hashcat: String,
+    hashcat_version: String,
+    cert_pem: String,
+) -> Result<()> {
     let ws_url = {
         let base = args.server.trim_end_matches('/');
         let base = base
@@ -414,6 +448,7 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
             instance_token: std::env::var("FJ_INSTANCE_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
+            hashcat_version: Some(hashcat_version),
         })
         .await?;
 
@@ -537,7 +572,8 @@ async fn run(args: &Args, data_dir: PathBuf, hashcat: String, cert_pem: String) 
             }
             ServerMsg::Rejected { reason } => {
                 tracing::error!(%reason, "server rejected connection");
-                break;
+                // An error exit, so systemd retries once the cause is fixed.
+                anyhow::bail!("the server rejected this agent: {reason}");
             }
             ServerMsg::Heartbeat => {}
             ServerMsg::ComputeKeyspace { req_id, task } => {
@@ -603,14 +639,14 @@ async fn compute_keyspace(
     task: &AgentTask,
     data_dir: &Path,
 ) -> std::result::Result<u64, String> {
-    let (primary, secondary, rules) = match resolve_task(server, cert_pem, data_dir, task).await {
+    let (inputs, rules) = match resolve_task(server, cert_pem, data_dir, task).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "keyspace file fetch failed");
             return Err(format!("keyspace file fetch: {e}"));
         }
     };
-    let rt = runner_task(task, data_dir, primary, secondary, rules);
+    let rt = runner_task(task, data_dir, inputs, rules);
     runner.keyspace(&rt).await.map_err(|e| {
         tracing::warn!(error = %e, "keyspace probe failed");
         e.to_string()
@@ -653,14 +689,13 @@ async fn ensure_file(server: &str, cert_pem: &str, data_dir: &Path, id: Uuid) ->
     Ok(dest)
 }
 
-/// Resolve a task's primary input (mask inline, or a fetched wordlist path) and
-/// its rule file paths, downloading any referenced files.
+/// Resolve a task's inputs to local paths, downloading any referenced files.
 async fn resolve_task(
     server: &str,
     cert_pem: &str,
     data_dir: &Path,
     task: &AgentTask,
-) -> Result<(String, Option<String>, Vec<String>)> {
+) -> Result<(AttackInputs, Vec<String>)> {
     let dict1 = match task.wordlist {
         Some(wid) => Some(
             ensure_file(server, cert_pem, data_dir, wid)
@@ -679,9 +714,6 @@ async fn resolve_task(
         ),
         None => None,
     };
-    let (primary, secondary) =
-        flamejob_core::order_positionals(task.attack_mode, dict1, dict2, task.mask.clone());
-    let primary = primary.ok_or_else(|| anyhow::anyhow!("task has no wordlist or mask"))?;
     let mut rules = Vec::new();
     for rid in &task.rules {
         rules.push(
@@ -691,7 +723,13 @@ async fn resolve_task(
                 .to_string(),
         );
     }
-    Ok((primary, secondary, rules))
+    let inputs = AttackInputs {
+        wordlist: dict1,
+        wordlist2: dict2,
+        mask: task.mask.clone(),
+        feed_args: task.feed_args.clone(),
+    };
+    Ok((inputs, rules))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,8 +761,7 @@ async fn run_task(
         return;
     }
 
-    let (primary, secondary, rules) = match resolve_task(&server, &cert_pem, &data_dir, &task).await
-    {
+    let (inputs, rules) = match resolve_task(&server, &cert_pem, &data_dir, &task).await {
         Ok(v) => v,
         Err(e) => {
             out_tx
@@ -737,7 +774,7 @@ async fn run_task(
             return;
         }
     };
-    let rt = runner_task(&task, &data_dir, primary, secondary, rules);
+    let rt = runner_task(&task, &data_dir, inputs, rules);
     let (tx, mut rx) = mpsc::channel(64);
     let handle = match runner.start(&rt, tx).await {
         Ok(h) => h,
@@ -856,8 +893,7 @@ async fn run_task(
 fn runner_task(
     task: &AgentTask,
     data_dir: &Path,
-    primary: String,
-    secondary: Option<String>,
+    inputs: AttackInputs,
     rules: Vec<String>,
 ) -> RunnerTask {
     let hash_file = data_dir
@@ -868,8 +904,7 @@ fn runner_task(
         hash_type: task.hash_type,
         attack_mode: task.attack_mode,
         hash_file: hash_file.display().to_string(),
-        primary,
-        secondary,
+        inputs,
         rules,
         keyspace_offset: task.keyspace_offset,
         keyspace_len: task.keyspace_len,

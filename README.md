@@ -39,9 +39,12 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
   demand is not counted by the autoscaler. Set or clear it at submit or at any
   time after (`PUT /hashlists/{id}/sensitive`), including mid-job; every change
   is audited.
-- **All five attack types in the structured submit form** — straight, combinator
-  (`-a 1`), mask, and both hybrids (`-a 6`, `-a 7`), with submits checked up
+- **Nine attack types in the structured submit form** — straight, combinator
+  (`-a 1`), mask, both hybrids (`-a 6`, `-a 7`), PCFG (`-a 4`), PRINCE (`-a 10`),
+  word inside a mask (`-a 12`) and token mask (`-a 13`), with submits checked up
   front for the inputs the attack needs (`400` naming what is missing).
+- **Needs hashcat 8.1.0 or newer** on every machine that cracks;
+  `deploy/install-hashcat.sh` installs it, online or offline, with checksums.
 - **Multi-tenant scheduling** — directory (AD/LDAP) auth with SID→role mapping,
   agent pools with per-group grants, weighted fair-share with per-group quotas,
   and preemption with priority-override and keyspace-handoff. See
@@ -70,6 +73,14 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history; the current capabilities:
   them with Caddy for automatic Let's Encrypt; worker agents connect over
   `wss://`, trusting the host's native roots plus an optional `--ca-bundle` for a
   private/Enterprise CA. See [docs/guides/tls.md](docs/guides/tls.md).
+
+## Installation guide
+
+New to flamejob? The [Installation, Usage and Administration Guide](docs/guides/installation-guide/FlameJob-Guide-2.7.4.pdf)
+goes from an empty Ubuntu 24.04 computer to a working 2.7.4 installation: a
+single server, distributed workers, and an optional standby server at a second
+site. It is laid out for double-sided printing in a three-ring binder. Edit the
+[Word version](docs/guides/installation-guide/FlameJob-Guide-2.7.4.docx).
 
 ## Workspace
 

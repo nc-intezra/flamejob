@@ -1,4 +1,4 @@
-use crate::rerun_prefill::{self, AvailableResources, ExtendStyle, RerunOverrides};
+use crate::rerun_prefill::{self, ExtendStyle, RerunOverrides};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -559,6 +559,7 @@ async fn submit_job_core(
                 wordlist_file_id2,
                 rule_file_ids,
                 mask: parsed.mask,
+                feed_args: parsed.feed_args,
                 extra_args: parsed.extra_args,
                 custom_raw: Some(raw),
                 arg_mode: ArgMode::FullCustom,
@@ -577,20 +578,8 @@ async fn submit_job_core(
         _ => {
             // The structured form names its inputs directly, so check the attack
             // has what it needs here rather than failing later in the scheduler.
-            rerun_prefill::check_attack_inputs(
-                attack_mode,
-                AvailableResources {
-                    has_wordlist1: config.wordlist_file_id.is_some(),
-                    has_wordlist2: config.wordlist_file_id2.is_some(),
-                    has_mask: config
-                        .mask
-                        .as_deref()
-                        .map(|m| !m.trim().is_empty())
-                        .unwrap_or(false),
-                },
-                !config.rule_file_ids.is_empty(),
-            )
-            .map_err(AppError::BadRequest)?;
+            rerun_prefill::check_attack_inputs(attack_mode, &config)
+                .map_err(AppError::BadRequest)?;
             let report =
                 crate::hcargs::validate(&config.extra_args, &crate::hcargs::Ctx { attack_mode });
             if !report.ok {
@@ -741,6 +730,7 @@ async fn rerun_job(
         wordlist_file_id2: body.wordlist_file_id2,
         rule_file_ids: body.rule_file_ids.clone(),
         extra_args: body.extra_args.clone(),
+        feed_args: body.feed_args.clone(),
         extend: body.extend_to_len.is_some(),
     };
     // A wordlist named in the body must be an ingested wordlist file.
@@ -781,25 +771,15 @@ async fn rerun_job(
     // apply to -a 0; a mask means nothing to a pure wordlist attack; and so on).
     // Full-custom carries its inputs in the typed command, so it is left alone.
     if attack_mode != parent_attack_mode && cfg.arg_mode != ArgMode::FullCustom {
-        let (uses_w1, uses_w2, uses_mask) = match attack_mode {
-            0 => (true, false, false),
-            1 => (true, true, false),
-            3 => (false, false, true),
-            6 | 7 => (true, false, true),
-            _ => (true, true, true),
-        };
-        if !uses_w1 {
-            cfg.wordlist_file_id = None;
-        }
-        if !uses_w2 {
+        // -a 12 and -a 13 take a second file only if their mask places it, and -a 4
+        // narrows to a mask only when asked: don't inherit either by surprise.
+        if matches!(attack_mode, 12 | 13) && body.wordlist_file_id2.is_none() {
             cfg.wordlist_file_id2 = None;
         }
-        if !uses_mask {
+        if attack_mode == 4 && body.mask.is_none() {
             cfg.mask = None;
         }
-        if attack_mode != 0 {
-            cfg.rule_file_ids.clear();
-        }
+        rerun_prefill::drop_unused_inputs(attack_mode, &mut cfg);
     }
 
     let mut warnings: Vec<String> = Vec::new();
@@ -819,7 +799,7 @@ async fn rerun_job(
             });
             if needs_charset {
                 return Err(AppError::BadRequest(format!(
-                    "the mask uses a custom charset (?1 to ?4), which only works with a mask attack (-a 3), not -a {attack_mode}; enter a mask without one"
+                    "the mask uses a custom charset (?1 to ?4), which doesn't work with -a {attack_mode}; enter a mask without one"
                 )));
             }
             warnings.push(format!(
@@ -898,36 +878,22 @@ async fn rerun_job(
                 }
             }
             provenance = Some(prev.provenance);
-            new_keyspace_preview = prev.new_keyspace.map(|k| k.to_string());
+            if attack_mode == 3 {
+                new_keyspace_preview = prev.new_keyspace.map(|k| k.to_string());
+            }
         }
     }
     // If no transform ran but we can preview the (possibly overridden) mask's K:
-    if new_keyspace_preview.is_none() {
+    if new_keyspace_preview.is_none() && matches!(attack_mode, 3 | 6 | 7) {
         if let Some(m) = &cfg.mask {
             new_keyspace_preview =
                 rerun_prefill::mask_keyspace(m, &NO_CUSTOM_CARDS).map(|k| k.to_string());
         }
     }
 
-    // --- Mode-escalation arity precondition (pure) → 400 ------------------------
-    if body.attack_mode.is_some() && attack_mode != parent_attack_mode {
-        let avail = AvailableResources {
-            has_wordlist1: cfg.wordlist_file_id.is_some(),
-            has_wordlist2: cfg.wordlist_file_id2.is_some(),
-            has_mask: cfg.mask.as_deref().map(|m| !m.is_empty()).unwrap_or(false),
-        };
-        if cfg.arg_mode != ArgMode::FullCustom {
-            rerun_prefill::check_attack_inputs(attack_mode, avail, !cfg.rule_file_ids.is_empty())
-                .map_err(AppError::BadRequest)?;
-        }
-        // Re-order positionals for the new mode (single source of truth), so the
-        // ordering stays single-sourced with the runner/control plane.
-        let _ = flamejob_core::order_positionals(
-            attack_mode,
-            cfg.wordlist_file_id.map(|id| id.to_string()),
-            cfg.wordlist_file_id2.map(|id| id.to_string()),
-            cfg.mask.clone(),
-        );
+    // --- Input check (pure) → 400, so a preview says so too ----------------------
+    if cfg.arg_mode != ArgMode::FullCustom {
+        rerun_prefill::check_attack_inputs(attack_mode, &cfg).map_err(AppError::BadRequest)?;
     }
 
     // --- `-O` candidate-length cap warning (pure; never blocks) -----------------
@@ -1084,6 +1050,7 @@ async fn job_lineage(
                     wordlist_file_id2: None,
                     rule_file_ids: vec![],
                     mask: None,
+                    feed_args: vec![],
                     extra_args: vec![],
                     custom_raw: None,
                     arg_mode: ArgMode::Structured,
@@ -1163,6 +1130,9 @@ fn summarize_config(cfg: &JobConfig, attack_mode: i16) -> String {
     let mut parts = vec![format!("-a {attack_mode}")];
     if let Some(m) = &cfg.mask {
         parts.push(format!("mask={m}"));
+    }
+    if !cfg.feed_args.is_empty() {
+        parts.push(cfg.feed_args.join(" "));
     }
     if cfg.wordlist_file_id.is_some() {
         parts.push("wordlist".into());
@@ -1357,18 +1327,16 @@ async fn validate_args(
             "-a".into(),
             am.to_string(),
         ];
-        // Order the positionals exactly as the runner will (same helper).
-        let (p1, p2) = flamejob_core::order_positionals(
-            am,
-            parsed.wordlist.as_ref().map(|r| r.raw.clone()),
-            parsed.wordlist2.as_ref().map(|r| r.raw.clone()),
-            parsed.mask.clone(),
-        );
-        if let Some(x) = p1 {
-            effective_preview.push(x);
-        }
-        if let Some(x) = p2 {
-            effective_preview.push(x);
+        // Build the attack's arguments exactly as the runner will (same helper).
+        let inputs = flamejob_core::AttackInputs {
+            wordlist: parsed.wordlist.as_ref().map(|r| r.raw.clone()),
+            wordlist2: parsed.wordlist2.as_ref().map(|r| r.raw.clone()),
+            mask: parsed.mask.clone(),
+            feed_args: parsed.feed_args.clone(),
+        };
+        if let Ok(argv) = flamejob_core::attack_argv(am, &inputs) {
+            effective_preview.extend(argv.positionals);
+            effective_preview.extend(argv.options);
         }
         for r in &parsed.rules {
             effective_preview.push("-r".into());
@@ -1386,6 +1354,7 @@ async fn validate_args(
             wordlist2,
             rules,
             mask: parsed.mask.clone(),
+            feed_args: parsed.feed_args.clone(),
         };
 
         return Ok(Json(ArgValidateResponse {

@@ -148,6 +148,28 @@ const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        code: "gpu_tables",
+        needles: &["can't hold the attack's tables"],
+        title: "The GPU is too small for this attack's tables",
+        cause: "PCFG (-a 4) and PRINCE (-a 10) keep their tables on the GPU. When they don't fit, hashcat makes them smaller, \
+                which renumbers the work. flamejob stops the chunk instead of searching the wrong part.",
+        fixes: &[
+            "PCFG: add the setting `omen=0`, or lower `costmax` (default 64).",
+            "PRINCE: use a smaller wordlist, or limit it with `wl-max`.",
+            "Or run the job in a pool whose GPUs have more memory.",
+        ],
+    },
+    Rule {
+        code: "hashcat_version",
+        needles: &["is too old: flamejob needs hashcat", "its install is incomplete"],
+        title: "The agent's hashcat is too old or incomplete",
+        cause: "flamejob needs hashcat 8.1.0 or newer, with its plugins and data files.",
+        fixes: &[
+            "Install it on the agent with `install-hashcat.sh`.",
+            "Check it with `fj-agent check-hashcat`.",
+        ],
+    },
+    Rule {
         code: "skip_limit",
         needles: &[
             "use of --skip/--limit is not supported",
@@ -241,13 +263,15 @@ const RULES: &[Rule] = &[
             "wordlist file",
             "job has no primary input",
             "needs a second input",
+            " needs a wordlist",
+            " needs a mask",
         ],
         title: "The job's inputs are missing or incomplete",
         cause: "A wordlist the job refers to was deleted, or the attack mode needs an input the job doesn't have \
                 (combinator and hybrid attacks need two).",
         fixes: &[
             "Use \"run again\" and choose a wordlist that exists.",
-            "For -a 1 pick two wordlists; for -a 6/-a 7 pick a wordlist and a mask.",
+            "For -a 1 pick two wordlists; for -a 6, -a 7 and -a 12 a wordlist and a mask; for -a 13 a token file and a mask.",
         ],
     },
     Rule {

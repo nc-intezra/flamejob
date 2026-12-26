@@ -18,7 +18,10 @@ use std::time::Duration;
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use flamejob_api::{Event, FanoutMode, JobConfig};
-use flamejob_core::{JobState, RunHandle, Runner, RunnerTask, StatusUpdate, TaskState};
+use flamejob_core::{
+    attack::{is_release_ordered, KEYSPACE_UNSTATED},
+    AttackInputs, JobState, RunHandle, Runner, RunnerTask, StatusUpdate, TaskState,
+};
 use flamejob_runner::LocalRunner;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
@@ -33,11 +36,13 @@ struct JobInputs {
     hash_type: i32,
     attack_mode: i16,
     hash_file: String,
-    primary: String,
-    secondary: Option<String>,
+    attack: AttackInputs,
     rules: Vec<String>,
     extra_args: Vec<String>,
     total_keyspace: i64,
+    /// Set for attacks ordered by hashcat's own algorithm and data: only agents on
+    /// this release may search the job, or their offsets would mean other candidates.
+    hashcat_version: Option<String>,
 }
 
 /// A chunk task currently executing.
@@ -1161,8 +1166,7 @@ impl Scheduler {
             hash_type: inputs.hash_type,
             attack_mode: inputs.attack_mode,
             hash_file: inputs.hash_file.clone(),
-            primary: inputs.primary.clone(),
-            secondary: inputs.secondary.clone(),
+            inputs: inputs.attack.clone(),
             rules: inputs.rules.clone(),
             keyspace_offset: offset,
             keyspace_len: len,
@@ -1356,9 +1360,8 @@ impl Scheduler {
         }
         tokio::fs::write(&hash_file, body).await?;
 
-        // Resolve dictionaries and mask, then order the positionals for the
-        // attack mode. `order_positionals` is the single source of truth, shared
-        // with the remote agent so the two can't diverge.
+        // Resolve the wordlists. `attack_argv` turns the inputs into arguments, here
+        // for the local runner and on the agent alike, so the two can't diverge.
         let dict1 = match cfg.wordlist_file_id {
             Some(wid) => Some(
                 file_path(&self.state.db, wid)
@@ -1375,15 +1378,13 @@ impl Scheduler {
             ),
             None => None,
         };
-        let (primary, secondary) =
-            flamejob_core::order_positionals(attack_mode, dict1, dict2, cfg.mask.clone());
-        let primary =
-            primary.ok_or_else(|| anyhow!("job has no primary input (wordlist or mask)"))?;
-        if matches!(attack_mode, 1 | 6 | 7) && secondary.is_none() {
-            return Err(anyhow!(
-                "attack mode {attack_mode} needs a second input (combinator/hybrid)"
-            ));
-        }
+        let attack = AttackInputs {
+            wordlist: dict1,
+            wordlist2: dict2,
+            mask: cfg.mask.clone(),
+            feed_args: cfg.feed_args.clone(),
+        };
+        flamejob_core::attack_argv(attack_mode, &attack).map_err(|e| anyhow!(e))?;
         let mut rules = Vec::new();
         for rid in &cfg.rule_file_ids {
             if let Some(p) = file_path(&self.state.db, *rid).await? {
@@ -1392,21 +1393,48 @@ impl Scheduler {
         }
 
         let hash_file = hash_file.display().to_string();
-        let probe = RunnerTask {
+        // Size a release-ordered attack on the newest hashcat among the agents that
+        // may run it, and keep the job to that release.
+        let (hashcat_version, probe_agents) =
+            if self.remote_fleet && is_release_ordered(attack_mode) {
+                let eligible = self.eligible_agents_for(job_id).await;
+                match self.state.agents.newest_release(eligible.as_deref()).await {
+                    Some((v, ids)) => (Some(v), Some(ids)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+        let mut probe = RunnerTask {
             task_id: Uuid::nil(),
             hash_type,
             attack_mode,
             hash_file: hash_file.clone(),
-            primary: primary.clone(),
-            secondary: secondary.clone(),
+            inputs: attack.clone(),
             rules: rules.clone(),
             keyspace_offset: 0,
             keyspace_len: 0,
             extra_args: cfg.extra_args.clone(),
             pinned_agent_id: None, // keyspace probe: any agent may answer
-            allowed_agents: None,  // probe is metadata-only; pool-blind by design
+            // Metadata-only, so blind to pools; bound only to the release chosen above.
+            allowed_agents: probe_agents,
         };
-        let total_keyspace = match self.runner.keyspace(&probe).await {
+        let mut sized = self.runner.keyspace(&probe).await;
+        // On a fast hash, PRINCE over a large wordlist has no countable keyspace: the
+        // GPU expands blocks of uneven size. Built on the CPU (-S) every candidate is
+        // one position, which can be split. Slower, but the job runs and is complete.
+        if attack_mode == 10
+            && matches!(&sized, Err(e) if e.to_string().contains(KEYSPACE_UNSTATED))
+            && !probe
+                .extra_args
+                .iter()
+                .any(|a| a == "-S" || a == "--slow-candidates")
+        {
+            tracing::info!(%job_id, "PRINCE keyspace can't be counted on the GPU; using --slow-candidates");
+            probe.extra_args.push("-S".into());
+            sized = self.runner.keyspace(&probe).await;
+        }
+        let total_keyspace = match sized {
             // The fleet must know the keyspace before it can admit the job. An
             // agent answering 0 means its own probe failed (it reports 0 on any
             // error), which is as unknown as no answer at all.
@@ -1433,11 +1461,11 @@ impl Scheduler {
             hash_type,
             attack_mode,
             hash_file,
-            primary,
-            secondary,
+            attack,
             rules,
-            extra_args: cfg.extra_args,
+            extra_args: probe.extra_args,
             total_keyspace,
+            hashcat_version,
         })
     }
 
@@ -1446,6 +1474,23 @@ impl Scheduler {
     /// local/unpooled job). `Some(set)` = members of those pools right now (may
     /// be empty, in which case the chunk waits for an authorized agent).
     async fn eligible_agents_for(&self, job_id: Uuid) -> Option<Vec<Uuid>> {
+        let base = self.pool_agents_for(job_id).await;
+        let release = {
+            let inputs = self.inputs.lock().await;
+            inputs.get(&job_id).and_then(|i| i.hashcat_version.clone())
+        };
+        let Some(release) = release else {
+            return base;
+        };
+        let same = self.state.agents.agents_on_release(&release).await;
+        Some(match base {
+            Some(b) => b.into_iter().filter(|a| same.contains(a)).collect(),
+            None => same,
+        })
+    }
+
+    /// The pool and sensitivity part of `eligible_agents_for`.
+    async fn pool_agents_for(&self, job_id: Uuid) -> Option<Vec<Uuid>> {
         let pools: Vec<Uuid> =
             sqlx::query_scalar("SELECT eligible_pool_ids FROM jobs WHERE id = $1")
                 .bind(job_id)

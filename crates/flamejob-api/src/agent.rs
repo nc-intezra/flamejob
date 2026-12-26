@@ -52,6 +52,9 @@ pub struct AgentInfo {
     /// reconnected since. Lets the dashboard show an OS-specific status icon.
     #[serde(default)]
     pub os: Option<String>,
+    /// The hashcat release a connected agent runs; `None` while it is away.
+    #[serde(default)]
+    pub hashcat_version: Option<String>,
 }
 
 // ---- WebSocket task protocol ----
@@ -71,10 +74,13 @@ pub struct AgentTask {
     pub mask: Option<String>,
     /// Wordlist file id the agent downloads from the control plane.
     pub wordlist: Option<Uuid>,
-    /// Second wordlist file id, for combinator attacks (`-a 1`). The agent
-    /// orders the positionals by `attack_mode` (see `order_positionals`).
+    /// Second wordlist file id, for attacks that take two. The agent builds the
+    /// command line from `attack_mode` (see `flamejob_core::attack_argv`).
     #[serde(default)]
     pub wordlist2: Option<Uuid>,
+    /// Settings of `-a 4` and `-a 10`.
+    #[serde(default)]
+    pub feed_args: Vec<String>,
     /// Rule file ids the agent downloads from the control plane.
     pub rules: Vec<Uuid>,
     pub keyspace_offset: i64,
@@ -127,6 +133,11 @@ pub enum AgentMsg {
         /// handshake is unchanged (protocol backward-tolerant, IF-02).
         #[serde(default)]
         instance_token: Option<String>,
+        /// What the agent's hashcat reports for `--version`, checked at startup.
+        /// Agents built before this field omit it, and the server turns them away: it can't tell
+        /// whether their hashcat can run the attacks.
+        #[serde(default)]
+        hashcat_version: Option<String>,
     },
     /// Advertise free capacity (number of tasks the agent can accept).
     Ready { slots: u32 },
