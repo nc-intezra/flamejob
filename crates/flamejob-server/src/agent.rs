@@ -114,6 +114,8 @@ fn agent_eligible(
 
 struct Conn {
     name: String,
+    /// The hashcat release the agent verified at startup.
+    hashcat: String,
     tx: mpsc::Sender<ServerMsg>,
     /// Free slots right now.
     slots: u32,
@@ -125,6 +127,7 @@ struct Conn {
 
 /// Live, in-memory view of a connected agent, for the status taxonomy.
 pub struct AgentLive {
+    pub hashcat: String,
     pub busy: bool,
     pub errored: bool,
 }
@@ -134,13 +137,20 @@ impl AgentHub {
         Arc::new(Self::default())
     }
 
-    async fn register(&self, agent_id: Uuid, name: String, tx: mpsc::Sender<ServerMsg>) {
+    async fn register(
+        &self,
+        agent_id: Uuid,
+        name: String,
+        hashcat: String,
+        tx: mpsc::Sender<ServerMsg>,
+    ) {
         let mut g = self.inner.lock().await;
         g.errored.remove(&agent_id);
         g.conns.insert(
             agent_id,
             Conn {
                 name,
+                hashcat,
                 tx,
                 slots: 0,
                 max_slots: 0,
@@ -212,6 +222,7 @@ impl AgentHub {
                 (
                     *id,
                     AgentLive {
+                        hashcat: c.hashcat.clone(),
                         busy: c.max_slots > 1 && c.slots == 0,
                         errored: g.errored.contains(id),
                     },
@@ -319,13 +330,47 @@ impl AgentHub {
         }
     }
 
-    /// Ask any ready agent to compute a keyspace. None if no agent is free.
+    /// Connected agents on exactly this hashcat release.
+    pub async fn agents_on_release(&self, release: &str) -> Vec<Uuid> {
+        let g = self.inner.lock().await;
+        g.conns
+            .iter()
+            .filter(|(_, c)| c.hashcat == release)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The newest hashcat release among the connected agents in `eligible` (all of
+    /// them when `None`, or when none in the set is connected), with every connected
+    /// agent that runs it.
+    pub async fn newest_release(&self, eligible: Option<&[Uuid]>) -> Option<(String, Vec<Uuid>)> {
+        let release = {
+            let g = self.inner.lock().await;
+            let newest = |only: Option<&[Uuid]>| {
+                g.conns
+                    .iter()
+                    .filter(|(id, _)| only.is_none_or(|o| o.contains(id)))
+                    .map(|(_, c)| c.hashcat.clone())
+                    .max_by_key(|v| flamejob_core::hashcat::parse_hashcat_version(v))
+            };
+            newest(eligible).or_else(|| newest(None))?
+        };
+        let ids = self.agents_on_release(&release).await;
+        Some((release, ids))
+    }
+
+    /// Ask a ready agent (one of `allowed`, if given) to compute a keyspace. None if
+    /// no such agent is free.
     async fn keyspace_probe(
         &self,
         task: AgentTask,
+        allowed: Option<&Vec<Uuid>>,
     ) -> Option<oneshot::Receiver<Result<Keyspace, String>>> {
         let mut g = self.inner.lock().await;
-        let (&agent_id, _) = g.conns.iter().find(|(_, c)| c.slots > 0)?;
+        let (&agent_id, _) = g
+            .conns
+            .iter()
+            .find(|(&a, c)| c.slots > 0 && agent_eligible(a, None, allowed))?;
         let tx = g.conns.get(&agent_id)?.tx.clone();
         let req_id = Uuid::new_v4();
         let (otx, orx) = oneshot::channel();
@@ -416,26 +461,16 @@ impl RemoteRunner {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        // Each positional is either a path to an uploaded file under the server's
-        // data_dir (basename = file id) or a mask string. Dictionaries travel by
-        // id (the agent fetches them); masks travel inline. The agent re-orders
-        // the positionals for the attack mode via `order_positionals`, so the two
-        // dictionaries go in `wordlist`/`wordlist2` and the mask in `mask`
-        // regardless of their positional order here.
+        // Wordlists travel by file id (the path's basename) and the agent fetches
+        // them; the mask and settings travel inline.
+        let i = &task.inputs;
         let mut wordlist = None;
+        if let Some(p) = &i.wordlist {
+            wordlist = file_id_of_path(p).await;
+        }
         let mut wordlist2 = None;
-        let mut mask = None;
-        for pos in std::iter::once(task.primary.clone()).chain(task.secondary.clone()) {
-            match file_id_of_path(&pos).await {
-                Some(id) => {
-                    if wordlist.is_none() {
-                        wordlist = Some(id);
-                    } else {
-                        wordlist2 = Some(id);
-                    }
-                }
-                None => mask = Some(pos),
-            }
+        if let Some(p) = &i.wordlist2 {
+            wordlist2 = file_id_of_path(p).await;
         }
         let mut rules = Vec::new();
         for r in &task.rules {
@@ -448,9 +483,10 @@ impl RemoteRunner {
             hash_type: task.hash_type,
             attack_mode: task.attack_mode,
             hashes,
-            mask,
+            mask: i.mask.clone(),
             wordlist,
             wordlist2,
+            feed_args: i.feed_args.clone(),
             rules,
             keyspace_offset: task.keyspace_offset,
             keyspace_len: task.keyspace_len,
@@ -476,8 +512,14 @@ impl Runner for RemoteRunner {
         // finalized as exhausted without running. Say why it is unknown instead,
         // so the scheduler can wait (no agent free) or retry and then fail
         // honestly (no answer).
-        match self.hub.keyspace_probe(at).await {
-            Some(rx) => match tokio::time::timeout(self.keyspace_timeout, rx).await {
+        // A PCFG attack loads its grammar before it can count: seconds, not milliseconds.
+        let wait = self.keyspace_timeout * if task.attack_mode == 4 { 3 } else { 1 };
+        match self
+            .hub
+            .keyspace_probe(at, task.allowed_agents.as_ref())
+            .await
+        {
+            Some(rx) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(Ok(ks))) => {
                     usable_keyspace(ks, &task.extra_args).map_err(flamejob_core::Error::Runner)
                 }
@@ -652,6 +694,7 @@ pub async fn list_agents(
                 } else {
                     "away"
                 };
+                let hashcat_version = live.get(&id).map(|l| l.hashcat.clone());
                 AgentInfo {
                     id,
                     name,
@@ -659,6 +702,7 @@ pub async fn list_agents(
                     enrolled_at,
                     last_seen,
                     os,
+                    hashcat_version,
                 }
             })
             .collect(),
@@ -741,6 +785,7 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
         cert_pem,
         os,
         instance_token,
+        hashcat_version,
     }) = hello
     else {
         let _ = sink
@@ -767,6 +812,24 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
         return;
     };
 
+    // Every agent must run a hashcat that can do every attack. The agent checks its
+    // own install at startup; this catches one that is too old to check or report.
+    let checked = match hashcat_version.as_deref() {
+        Some(v) => flamejob_core::check_hashcat_version(v).map(|_| v.to_string()),
+        None => Err(format!(
+            "this fj-agent is too old: upgrade it, and install hashcat {} or newer",
+            flamejob_core::min_hashcat_str()
+        )),
+    };
+    let hashcat_version = match checked {
+        Ok(v) => v,
+        Err(reason) => {
+            tracing::warn!(%agent_id, %name, %reason, "agent refused");
+            let _ = sink.send(Message::Text(reject(&reason))).await;
+            return;
+        }
+    };
+
     // Writer task: hub -> socket.
     let (tx, mut rx) = mpsc::channel::<ServerMsg>(64);
     let writer = tokio::spawn(async move {
@@ -781,7 +844,7 @@ async fn handle_agent(socket: WebSocket, state: AppState) {
     let _ = tx.send(ServerMsg::Welcome { agent_id }).await;
     state
         .agents
-        .register(agent_id, name.clone(), tx.clone())
+        .register(agent_id, name.clone(), hashcat_version, tx.clone())
         .await;
     // Record the agent's OS alongside the online transition. NULLIF keeps the
     // stored value when a (pre-OS-reporting) agent sends a blank os.
@@ -1037,12 +1100,13 @@ mod tests {
             mask: Some("?d?d".into()),
             wordlist: None,
             wordlist2: None,
+            feed_args: vec![],
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
             extra_args: vec![],
         };
-        assert!(hub.keyspace_probe(task).await.is_none());
+        assert!(hub.keyspace_probe(task, None).await.is_none());
     }
 
     #[test]
@@ -1083,7 +1147,8 @@ mod tests {
         let hub = AgentHub::new();
         let agent = Uuid::new_v4();
         let (tx, _rx) = mpsc::channel(8);
-        hub.register(agent, "gpu-1".into(), tx).await;
+        hub.register(agent, "gpu-1".into(), "v8.1.0".into(), tx)
+            .await;
         // Connected but no slots advertised yet.
         assert_eq!(hub.capacity().await, 0);
         hub.set_ready(agent, 3).await;
@@ -1099,6 +1164,7 @@ mod tests {
             mask: Some("?d?d?d?d".into()),
             wordlist: None,
             wordlist2: None,
+            feed_args: vec![],
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -1117,6 +1183,7 @@ mod tests {
             mask: Some("?d?d".into()),
             wordlist: None,
             wordlist2: None,
+            feed_args: vec![],
             rules: vec![],
             keyspace_offset: 0,
             keyspace_len: 0,
@@ -1131,8 +1198,8 @@ mod tests {
         // a1 has a free slot now; a2 is connected but has no free slot yet.
         let (tx1, mut rx1) = mpsc::channel(8);
         let (tx2, mut rx2) = mpsc::channel(8);
-        hub.register(a1, "gpu-1".into(), tx1).await;
-        hub.register(a2, "gpu-2".into(), tx2).await;
+        hub.register(a1, "gpu-1".into(), "v8.1.0".into(), tx1).await;
+        hub.register(a2, "gpu-2".into(), "v8.1.0".into(), tx2).await;
         hub.set_ready(a1, 1).await;
 
         // Dispatch a task pinned to a2 (which is full). It must NOT run on a1.
@@ -1163,7 +1230,7 @@ mod tests {
         let hub = AgentHub::new();
         let a = Uuid::new_v4();
         let (tx, _rx) = mpsc::channel(8);
-        hub.register(a, "gpu-1".into(), tx).await;
+        hub.register(a, "gpu-1".into(), "v8.1.0".into(), tx).await;
         hub.set_ready(a, 2).await; // multi-slot agent, 2 free
         let l = hub.live().await;
         assert!(
@@ -1193,8 +1260,8 @@ mod tests {
         let (a1, a2) = (Uuid::new_v4(), Uuid::new_v4());
         let (tx1, mut rx1) = mpsc::channel(8);
         let (tx2, mut rx2) = mpsc::channel(8);
-        hub.register(a1, "gpu-1".into(), tx1).await;
-        hub.register(a2, "gpu-2".into(), tx2).await;
+        hub.register(a1, "gpu-1".into(), "v8.1.0".into(), tx1).await;
+        hub.register(a2, "gpu-2".into(), "v8.1.0".into(), tx2).await;
         // Both have a free slot, but the task's pool allows only a2.
         hub.set_ready(a1, 1).await;
         hub.set_ready(a2, 1).await;
@@ -1212,5 +1279,36 @@ mod tests {
             Ok(ServerMsg::Assign { task }) => assert_eq!(task.task_id, task_id),
             other => panic!("expected task on the allowed agent a2, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn release_ordered_jobs_are_sized_and_kept_on_one_release() {
+        let hub = AgentHub::new();
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        let mut rxs = Vec::new();
+        for (id, v) in ids.iter().zip(["v8.1.0", "v8.10.0", "v8.1.0"]) {
+            let (tx, rx) = mpsc::channel(8);
+            hub.register(*id, "a".into(), v.into(), tx).await;
+            hub.set_ready(*id, 1).await;
+            rxs.push(rx);
+        }
+        // Newest is by number, not by text (8.10 > 8.1).
+        let (v, on) = hub.newest_release(None).await.unwrap();
+        assert_eq!((v.as_str(), on), ("v8.10.0", vec![ids[1]]));
+        // Only the agents that may run the job decide the release...
+        let (v, mut on) = hub.newest_release(Some(&[ids[0]])).await.unwrap();
+        on.sort();
+        let mut want = vec![ids[0], ids[2]];
+        want.sort();
+        assert_eq!((v.as_str(), on), ("v8.1.0", want));
+        // ...unless none of them is connected, so sizing never blocks the queue.
+        let away = Uuid::new_v4();
+        assert!(hub.newest_release(Some(&[away])).await.is_some());
+        // The probe goes to an allowed agent only.
+        hub.keyspace_probe(mk_task(), Some(&vec![ids[1]]))
+            .await
+            .unwrap();
+        assert!(rxs[0].try_recv().is_err() && rxs[2].try_recv().is_err());
+        assert!(rxs[1].try_recv().is_ok());
     }
 }

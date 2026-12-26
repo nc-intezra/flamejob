@@ -25,6 +25,8 @@
 //! typed resource names to ingested file ids) is deferred to the UI phase — see
 //! `claude/custom-cracking-args-design.md`.
 
+use flamejob_core::attack::{self, attack_uses};
+
 /// How flamejob treats a given hashcat option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -477,8 +479,7 @@ fn canonical(spec: &OptSpec) -> String {
 /// dropdowns are authoritative.)
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx {
-    /// hashcat attack mode as chosen in the dropdown (`-a`): 0 wordlist,
-    /// 1 combinator, 3 mask, 6/7 hybrid.
+    /// hashcat attack mode as chosen in the dropdown (`-a`).
     pub attack_mode: i16,
 }
 
@@ -535,16 +536,27 @@ fn cross_check(spec: &OptSpec, ctx: &Ctx) -> Option<String> {
     let name = canonical(spec);
     let is_increment = matches!(spec.long, "increment" | "increment-min" | "increment-max");
     let is_charset = spec.long.starts_with("custom-charset");
-    if (is_increment || is_charset) && ctx.attack_mode != 3 {
+    if is_increment && !matches!(ctx.attack_mode, 3 | 13) {
         return Some(format!(
-            "{name} applies only to mask attacks (-a 3); this job uses -a {}",
+            "{name} applies only to mask attacks (-a 3 and -a 13); this job uses -a {}",
+            ctx.attack_mode
+        ));
+    }
+    if ctx.attack_mode == 13 && matches!(spec.long, "custom-charset1" | "custom-charset2") {
+        return Some(format!(
+            "{name} is set from the job's token files for -a 13; use -3 or -4 for a charset of your own"
+        ));
+    }
+    if is_charset && !matches!(ctx.attack_mode, 3 | 4 | 12 | 13) {
+        return Some(format!(
+            "{name} applies only to attacks with a full mask (-a 3, -a 4, -a 12 and -a 13); this job uses -a {}",
             ctx.attack_mode
         ));
     }
     let is_rule_lr = matches!(spec.long, "rule-left" | "rule-right");
-    if is_rule_lr && ctx.attack_mode != 1 {
+    if is_rule_lr && !matches!(ctx.attack_mode, 1 | 12) {
         return Some(format!(
-            "{name} applies only to combinator attacks (-a 1); this job uses -a {}",
+            "{name} applies only to attacks that join words (-a 1 and -a 12); this job uses -a {}",
             ctx.attack_mode
         ));
     }
@@ -595,6 +607,18 @@ pub fn without_increment(tokens: &[String]) -> Vec<String> {
         matches!(s.long, "increment" | "increment-min" | "increment-max")
     })
     .0
+}
+
+/// Take one option's value out of a flag list (`-1 x`, `-1x`, `--custom-charset1=x`).
+fn take_value(tokens: &[String], long: &str) -> (Vec<String>, Option<String>) {
+    let (kept, taken) = partition(tokens, |s| s.long == long);
+    let value = match taken.as_slice() {
+        [] => None,
+        [one] if one.starts_with("--") => one.split_once('=').map(|(_, v)| v.to_string()),
+        [one] => Some(one.chars().skip(2).collect()),
+        [.., last] => Some(last.clone()),
+    };
+    (kept, value.filter(|v: &String| !v.is_empty()))
 }
 
 /// Validate a pre-tokenised argument list (e.g. `JobConfig.extra_args`) in
@@ -735,6 +759,19 @@ pub fn validate(tokens: &[String], ctx: &Ctx) -> Report {
                         idx,
                         &tok,
                         format!("{name_disp} expects an integer, got `{value}`"),
+                    ));
+                    continue;
+                }
+                // hashcat reads a charset value that names a file from that file. In
+                // -a 13 each line would become a guess, so a path is refused.
+                if ctx.attack_mode == 13
+                    && spec.long.starts_with("custom-charset")
+                    && value.contains(['/', '\\'])
+                {
+                    errors.push(diag(
+                        idx,
+                        &tok,
+                        format!("{name_disp} can't contain a slash in -a 13: hashcat would read it as a file on the agent"),
                     ));
                     continue;
                 }
@@ -895,10 +932,12 @@ pub struct FullParse {
     pub attack_mode: Option<i16>,
     pub hash_type: Option<i32>,
     pub wordlist: Option<ResourceRef>,
-    /// Second wordlist, for combinator (`-a 1`); `None` otherwise.
+    /// Second wordlist, for the attacks that take one.
     pub wordlist2: Option<ResourceRef>,
     pub rules: Vec<ResourceRef>,
     pub mask: Option<String>,
+    /// Attack settings of `-a 4` and `-a 10`.
+    pub feed_args: Vec<String>,
     pub extra_args: Vec<String>,
     pub errors: Vec<Diagnostic>,
 }
@@ -937,10 +976,10 @@ impl FullParse {
 
 /// Parse a full-custom command (the whole hashcat invocation, typed by the
 /// operator) into its identity, resources and tuning flags. Pure and
-/// deterministic; DB-free. Supports the attack modes the backend can represent:
-/// `-a 0` (wordlist, optional `-r` rules) and `-a 3` (mask). Tuning flags are
+/// deterministic; DB-free. Supports every mode in `flamejob_core::attack`. In
+/// `-a 13` the values of `-1` and `-2` name ingested token files. Tuning flags are
 /// validated via the same allowlist as semi-custom mode; `-m`/`-a`/`-r` and the
-/// single positional (wordlist name or mask literal) are extracted.
+/// positionals are extracted.
 pub fn parse_full(tokens: &[String]) -> FullParse {
     let mut errors: Vec<Diagnostic> = Vec::new();
     let mut attack_mode: Option<i16> = None;
@@ -1071,14 +1110,13 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
         }
     }
 
-    const SUPPORTED: [i16; 5] = [0, 1, 3, 6, 7];
     let am = match attack_mode {
-        Some(a) if SUPPORTED.contains(&a) => Some(a),
+        Some(a) if attack_uses(a).is_some() => Some(a),
         Some(other) => {
             errors.push(diag(
                 0,
                 &format!("-a {other}"),
-                "full-custom supports -a 0 (wordlist), -a 1 (combinator), -a 3 (mask), -a 6 (hybrid wordlist+mask), -a 7 (hybrid mask+wordlist)",
+                format!("full-custom supports -a {}", attack::ATTACK_MODES_TEXT),
             ));
             None
         }
@@ -1087,6 +1125,15 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
             None
         }
     };
+
+    // -a 13: `-1` and `-2` name token files, which are ingested wordlists.
+    let mut tokens13 = (None, None);
+    if am == Some(13) {
+        let (r, t1) = take_value(&rest, "custom-charset1");
+        let (r, t2) = take_value(&r, "custom-charset2");
+        rest = r;
+        tokens13 = (t1, t2);
+    }
 
     // Tuning flags share the semi-custom allowlist and attack-mode cross-checks.
     let semi = validate(
@@ -1111,6 +1158,7 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
     let mut wordlist = None;
     let mut wordlist2 = None;
     let mut mask = None;
+    let mut feed_args: Vec<String> = Vec::new();
     let np = positionals.len();
     let pos = |i: usize| positionals.get(i).map(|(idx, raw)| (*idx, raw.clone()));
     match am {
@@ -1183,7 +1231,79 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
                 wordlist = dict_ref(&mut errors, i, &p);
             }
         }
+        Some(4) => {
+            for (_, p) in &positionals {
+                match p.strip_prefix("mask=") {
+                    Some(m) => mask = Some(m.to_string()),
+                    None => feed_args.push(p.clone()),
+                }
+            }
+        }
+        Some(10) => {
+            if np == 0 {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a PRINCE attack (-a 10) takes a wordlist, then settings such as pw-min=8",
+                ));
+            }
+            if let Some((i, p)) = pos(0) {
+                wordlist = dict_ref(&mut errors, i, &p);
+            }
+            feed_args = positionals.iter().skip(1).map(|(_, p)| p.clone()).collect();
+        }
+        Some(12) => {
+            if !(2..=3).contains(&np) {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a hybrid attack (-a 12) takes a mask with ?w, then one or two wordlists",
+                ));
+            }
+            if let Some((_, p)) = pos(0) {
+                mask = Some(p);
+            }
+            if let Some((i, p)) = pos(1) {
+                wordlist = dict_ref(&mut errors, i, &p);
+            }
+            if let Some((i, p)) = pos(2) {
+                wordlist2 = dict_ref(&mut errors, i, &p);
+            }
+        }
+        Some(13) => {
+            if np != 1 {
+                errors.push(diag(
+                    0,
+                    "(positionals)",
+                    "a token mask attack (-a 13) takes exactly one mask",
+                ));
+            }
+            if let Some((_, p)) = pos(0) {
+                mask = Some(p);
+            }
+            match &tokens13.0 {
+                Some(t) => wordlist = dict_ref(&mut errors, 0, t),
+                None => errors.push(diag(
+                    0,
+                    "-1",
+                    "-a 13 needs -1 with the name of an ingested token file (a wordlist with one token per line)",
+                )),
+            }
+            if let Some(t) = &tokens13.1 {
+                wordlist2 = dict_ref(&mut errors, 0, t);
+            }
+        }
         _ => {}
+    }
+    if let Some(a) = am {
+        if let Err(e) = attack::check_feed_args(a, &feed_args, mask.is_some()) {
+            errors.push(diag(0, "(settings)", e));
+        }
+        if let Some(m) = &mask {
+            if let Err(e) = attack::check_mask(a, m, wordlist2.is_some()) {
+                errors.push(diag(0, m, e));
+            }
+        }
     }
 
     FullParse {
@@ -1194,6 +1314,7 @@ pub fn parse_full(tokens: &[String]) -> FullParse {
         wordlist2,
         rules,
         mask,
+        feed_args,
         extra_args,
         errors,
     }
@@ -1623,5 +1744,99 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.reason.contains("wordlist then a mask")));
+    }
+
+    #[test]
+    fn flags_follow_the_new_attacks() {
+        let v = |a, t: &[&str]| validate(&toks(t), &Ctx { attack_mode: a });
+        assert!(v(12, &["-1", "?l?d", "-j", "c", "-k", "u"]).ok);
+        assert!(!v(12, &["--increment"]).ok);
+        assert!(v(13, &["--increment", "-3", "abc"]).ok);
+        // The token files own -1 and -2; a path would be read off the agent's disk.
+        assert!(!v(13, &["-1", "abc"]).ok);
+        assert!(!v(13, &["-3", "/etc/shadow"]).ok);
+        assert!(!v(13, &["-4etc/shadow"]).ok);
+        assert!(!v(10, &["-1", "abc"]).ok);
+        assert!(v(4, &["-1", "tT", "-O"]).ok);
+    }
+
+    #[test]
+    fn full_pcfg() {
+        let p = parse_full(&toks(&["-a", "4"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert!(p.wordlist.is_none() && p.feed_args.is_empty());
+        let p = parse_full(&toks(&[
+            "-m",
+            "0",
+            "-a",
+            "4",
+            "default-passwords",
+            "omen=0",
+            "mask=?u?l?l?d",
+        ]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.feed_args, toks(&["default-passwords", "omen=0"]));
+        assert_eq!(p.mask.as_deref(), Some("?u?l?l?d"));
+        for bad in ["/root/rules", "hintfile=/etc/passwd", "lookup=x"] {
+            assert!(!parse_full(&toks(&["-a", "4", bad])).ok, "{bad}");
+        }
+    }
+
+    #[test]
+    fn full_prince() {
+        let p = parse_full(&toks(&[
+            "-a",
+            "10",
+            "words.txt",
+            "pw-min=8",
+            "elem-cnt-max=3",
+        ]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "words.txt");
+        assert_eq!(p.feed_args, toks(&["pw-min=8", "elem-cnt-max=3"]));
+        assert!(!parse_full(&toks(&["-a", "10"])).ok);
+        assert!(!parse_full(&toks(&["-a", "10", "a.txt", "b.txt"])).ok);
+    }
+
+    #[test]
+    fn full_hybrid_12() {
+        let p = parse_full(&toks(&["-a", "12", "?w-?q!", "a.txt", "b.txt"]));
+        assert!(p.ok, "errors: {:?}", p.errors);
+        assert_eq!(p.mask.as_deref(), Some("?w-?q!"));
+        assert_eq!(p.wordlist.as_ref().unwrap().raw, "a.txt");
+        assert_eq!(p.wordlist2.as_ref().unwrap().raw, "b.txt");
+        assert!(!parse_full(&toks(&["-a", "12", "?d?d", "a.txt"])).ok);
+        assert!(!parse_full(&toks(&["-a", "12", "?w?d"])).ok);
+    }
+
+    #[test]
+    fn full_token_mask_takes_its_token_files_from_1_and_2() {
+        for t in [
+            &[
+                "-a",
+                "13",
+                "?1?2?d",
+                "-1",
+                "greek.txt",
+                "-2",
+                "emoji.txt",
+                "-O",
+            ][..],
+            &[
+                "-a",
+                "13",
+                "?1?2?d",
+                "-1greek.txt",
+                "--custom-charset2=emoji.txt",
+                "-O",
+            ][..],
+        ] {
+            let p = parse_full(&toks(t));
+            assert!(p.ok, "errors: {:?}", p.errors);
+            assert_eq!(p.wordlist.as_ref().unwrap().raw, "greek.txt");
+            assert_eq!(p.wordlist2.as_ref().unwrap().raw, "emoji.txt");
+            assert_eq!(p.extra_args, toks(&["-O"]));
+        }
+        assert!(!parse_full(&toks(&["-a", "13", "?1?d"])).ok);
     }
 }

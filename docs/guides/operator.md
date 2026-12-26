@@ -8,7 +8,7 @@ This guide documents flamejob **2.7.4**. You'll mostly work in the **browser das
 
 What's new for operators since the 1.x guides:
 
-- Submit jobs in three ways — **Structured**, **Semi-custom** (extra tuning flags) and **Full custom** (type the whole hashcat command) — with all five attack types, including combinator and the two hybrids (§6).
+- Submit jobs in three ways — **Structured**, **Semi-custom** (extra tuning flags) and **Full custom** (type the whole hashcat command) — with nine attack types, from wordlists and masks to PCFG and PRINCE (§6).
 - **Run again** a job (same again, longer passwords, or a different attack), and see its **history** (§7).
 - Mark a hashlist **sensitive** so it is never sent to rented cloud machines (§4).
 - An `error` job explains **why it failed** and what to try (§8).
@@ -107,12 +107,26 @@ Open **Submit a job**:
    To choose yourself, type part of a name or a hashcat `-m` number. A number that isn't in the list (a type from a newer hashcat) works too, if your agents' hashcat supports it.
 2. Give the job a **Job name**, and tick **sensitive** if the hashes must stay off cloud machines (§4).
 3. Choose how to compose the attack:
-   - **Structured** — pick the **Attack** and fill in what it needs from dropdowns: dictionary (wordlist, optional **Rule**), combinator (wordlist + **Second wordlist**), mask (**Mask**), wordlist + mask, or mask + wordlist.
+   - **Structured** — pick the **Attack** and fill in what it needs from dropdowns: dictionary (wordlist, optional **Rule**), combinator (wordlist + **Second wordlist**), mask (**Mask**), wordlist + mask, mask + wordlist, or one of the four in *Choosing one of the newer attacks* below.
    - **Semi-custom** — the same dropdowns plus **Extra tuning flags** (for example `-O`). Flags are checked as you type; anything not allowed is marked with the reason.
    - **Full custom** — type the whole hashcat command in **Full hashcat command**, e.g. `-m 1000 -a 0 rockyou.txt -r best64.rule`. The server reads the attack mode, checks `-m` against the hash file, and matches wordlist and rule **names** to your uploaded files. If two files share a name, use `@wordlist:<id>` or `@rule:<id>` instead. The derived settings are shown read-only.
 4. Click **Submit to agents**. The dashboard creates the hashlist, imports the hashes and queues the job in one step.
 
 Submit stays disabled while anything is invalid. Some hashcat options are never allowed, because flamejob manages them itself or because they would reach outside the job: `--skip`, `--limit`, `--session`, `--outfile`, `--potfile-path`, `--debug-file` and similar. Rule files work only with a dictionary attack (`-a 0`).
+
+### Choosing one of the newer attacks
+
+| Attack | What you give it | Good for |
+| --- | --- | --- |
+| **PCFG** (`-a 4`) | Nothing, or a mask to limit the shape, and settings | A first try with no wordlist: guesses come from a model of real passwords, likeliest first |
+| **PRINCE** (`-a 10`) | One wordlist | Passwords made of several words, such as `mycat2019` |
+| **Word inside a mask** (`-a 12`) | A mask with `?w`, one or two wordlists | Characters on both sides of a word: `?d?w?d?d`. `?q`, after `?w`, takes a word from the second list |
+| **Token mask** (`-a 13`) | A mask with `?1`, one or two token files | Positions that hold a whole word, an emoji or a non-Latin letter |
+
+- **Settings** (PCFG and PRINCE) are separated by spaces. PCFG: `pwmin=8 pwmax=12` for the length, `contains=1987` for a known piece, `hints hintwords=tom,sarah` to build on known words, or a keyboard layout such as `default-passwords keyboard-walks-russian`. PRINCE: `pw-min=8 pw-max=16 elem-cnt-max=3`.
+- A **token file** is a text file with one token per line, uploaded as a wordlist. hashcat ships ready-made ones for emoji, Greek, Cyrillic and others in its `tokensets/` folder. In a full command, name it after `-1`: `-a 13 ?1?1?d -1 greek.txt`.
+- PCFG with no mask has far more guesses than any fleet can finish. Cancel it when new passwords stop coming.
+- PRINCE works best with a few thousand words. On fast hash types a long list runs much slower, because the guesses are then built on the CPU.
 
 ### With `fj`
 
@@ -137,7 +151,9 @@ fj job submit --hashlist <hashlist-id> --name corp-hybrid-1 \
               --attack-mode 6 --wordlist rockyou.txt --mask '?d?d?d?d'
 ```
 
-- `--attack-mode` / `-a` is hashcat's attack number (`0` wordlist, `3` mask, `6`/`7` hybrid; default `0`). Combinator (`-a 1`) needs a second wordlist, which `fj` has no flag for — submit it from the dashboard.
+- `--attack-mode` / `-a` is hashcat's attack number (`0` wordlist, `1` two wordlists, `3` mask, `4` PCFG, `6`/`7`/`12` hybrid, `10` PRINCE, `13` token mask; default `0`).
+- `--wordlist2` is the second wordlist of `-a 1` and `-a 12`, or the `?2` token file of `-a 13`.
+- `--setting` is a setting of `-a 4` or `-a 10`; repeat it for several, e.g. `-a 10 --wordlist words.txt --setting pw-min=8`.
 - `--wordlist` takes **either** a file id (from `fj file add`) **or** a path to a local wordlist, which `fj` uploads for you before submitting. A value that's neither a known id nor an existing file is rejected.
 - `--mask` takes a hashcat mask string (e.g. `?a?a?a?a`) for a mask attack or the mask side of a hybrid.
 - `--rule` applies a rule file to a dictionary attack (`-a 0` only): a file id **or** a local path, uploaded for you as kind `rule`. Repeat `--rule` to apply several rule files in order, e.g. `--wordlist rockyou.txt --rule best64.rule`.

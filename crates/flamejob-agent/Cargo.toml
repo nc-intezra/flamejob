@@ -22,6 +22,7 @@ depends = "$auto"
 maintainer-scripts = "debian/"
 assets = [
     ["target/release/fj-agent", "usr/bin/", "755"],
+    ["../../deploy/install-hashcat.sh", "usr/share/flamejob-agent/install-hashcat.sh", "755"],
     ["../../deploy/flamejob-agent.service", "lib/systemd/system/flamejob-agent.service", "644"],
 ]
 

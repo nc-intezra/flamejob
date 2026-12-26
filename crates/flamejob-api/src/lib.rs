@@ -86,13 +86,20 @@ pub struct JobBurstPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JobConfig {
     pub wordlist_file_id: Option<Uuid>,
-    /// Second wordlist, for combinator attacks (`-a 1`): the right-hand
-    /// dictionary. `None` for every other attack mode.
+    /// Second wordlist: the right-hand one of a combinator (`-a 1`), the `?q` word
+    /// of `-a 12`, or the `?2` token file of `-a 13`.
     #[serde(default)]
     pub wordlist_file_id2: Option<Uuid>,
     #[serde(default)]
     pub rule_file_ids: Vec<Uuid>,
+    /// The mask. `-a 12` marks the word with `?w` (and a second one with `?q`);
+    /// `-a 13` uses `?1`/`?2` for the tokens of its token files; for `-a 4` it is
+    /// optional and limits the grammar to one shape.
     pub mask: Option<String>,
+    /// Settings of `-a 4` (ruleset names such as `default-passwords`, then
+    /// `name=value`) and `-a 10` (`pw-min=8`). Allowlisted; empty for other modes.
+    #[serde(default)]
+    pub feed_args: Vec<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     /// The custom command/flags as the operator typed them (semi- or
@@ -176,6 +183,9 @@ pub struct DerivedConfig {
     /// The literal mask (for `-a 3`, or the mask side of a hybrid attack); null
     /// otherwise.
     pub mask: Option<String>,
+    /// Attack settings of `-a 4` and `-a 10`, as typed.
+    #[serde(default)]
+    pub feed_args: Vec<String>,
 }
 
 /// One rejected token in an argument-validation response.
@@ -716,7 +726,7 @@ pub struct ScaleResponse {
 /// makes the clone a structured job with the parent's other inputs and flags.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct RerunRequest {
-    /// New attack mode (`-a`). Enables mode escalation (e.g. 3 → 1/6/7).
+    /// New attack mode (`-a`), e.g. from a mask to a hybrid or PCFG attack.
     #[serde(default)]
     pub attack_mode: Option<i16>,
     /// New mask (brute `-a 3`, or the mask side of a hybrid). Replaces the parent.
@@ -742,6 +752,10 @@ pub struct RerunRequest {
     /// with `custom_raw`.
     #[serde(default)]
     pub rule_file_ids: Option<Vec<Uuid>>,
+    /// Replacement attack settings (`-a 4` and `-a 10`). Omitted keeps the parent's
+    /// when the attack stays the same; an empty list removes them.
+    #[serde(default)]
+    pub feed_args: Option<Vec<String>>,
     /// Replacement tuning flags; when present, replaces the parent's `extra_args`.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,

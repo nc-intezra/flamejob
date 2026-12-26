@@ -18,9 +18,12 @@ control (below).
 - **NVIDIA driver** installed. The agent reads GPU telemetry with `nvidia-smi`,
   which the driver installs (usually on `PATH` as
   `C:\Windows\System32\nvidia-smi.exe`). Verify with `nvidia-smi` in a terminal.
-- **hashcat for Windows** extracted somewhere on the machine (e.g.
+- **hashcat 8.1.0 or newer for Windows** (the agent refuses to start with anything
+  older or incomplete) extracted somewhere on the machine (e.g.
   `C:\tools\hashcat\hashcat.exe`). Download it from https://hashcat.net. Confirm
-  it sees the GPU with `hashcat -I`.
+  it with `fj-agent check-hashcat C:\tools\hashcat\hashcat.exe`. Compare the
+  download's SHA-256 (`certutil -hashfile hashcat-8.1.0.7z SHA256`) with
+  `876b8f03c980580a5293334476ddf9ebf5781c4f730c87373c1b4d44eeea97a0`.
 - Administrator rights to install the MSI (it registers a service).
 
 ## Install (interactive)

@@ -6,9 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-No migration. The agents do not need upgrading for these.
+**Minimum requirement: hashcat 8.1.0 on every machine that cracks.** Ubuntu's own
+packages (6.2.5, 6.2.6 and 7.1.2) are too old. Agents and local-runner servers
+check hashcat when they start and refuse to run without a complete 8.1.0 or newer.
+**Upgrade every agent together with the server:** the new server turns away agents
+that don't report their hashcat. See "Upgrade note". No migration.
+
+### Upgrade note
+1. Finish or pause running jobs.
+2. On each agent, install hashcat with `install-hashcat.sh` (in the release's
+   `flamejob-hashcat-8.1.0-offline.tar.gz`, and in `deploy/`), then the new
+   `fj-agent`. Check with `fj-agent check-hashcat`. Both work with the old server.
+3. Upgrade and restart the server, then start the agents.
+4. NVIDIA agents need driver 500 or newer, and CUDA Toolkit 12 or newer for full
+   speed. Ubuntu 22.04's own CUDA and PoCL packages are too old for hashcat 8.
+5. Move each agent's `flamejob.pot` aside. hashcat 8 writes some hashes, Wi-Fi among
+   them, differently, and a hash already in the potfile is not reported again.
 
 ### Added
+- **Four new attacks**, in the submit form, **Run again**, full commands, the API and
+  `fj job submit`:
+  - **PCFG (`-a 4`)**: hashcat's trained model of real passwords makes the guesses,
+    likeliest first. No wordlist needed. A mask can limit it to one shape.
+  - **PRINCE (`-a 10`)**: joins words from one wordlist into longer passwords.
+  - **Word inside a mask (`-a 12`)**: `?d?w?d?d` puts the word anywhere in the mask;
+    `?q` adds a word from a second wordlist.
+  - **Token mask (`-a 13`)**: a mask whose `?1` and `?2` stand for whole lines of a
+    token file: words, emoji, non-Latin letters. Token files are uploaded as
+    wordlists, one token per line.
+- **`feed_args`** in the job config and `POST /jobs/{id}/rerun` (**Settings** in the
+  dashboard, `--setting` in `fj`) for the settings of `-a 4` and `-a 10`, such as
+  `pwmin=8` or a ruleset name. Names and values are checked against an allowlist;
+  settings that read files on the agent are refused.
+- **`deploy/install-hashcat.sh`** installs hashcat 8.1.0 on Ubuntu 22.04, 24.04 and
+  26.04, from an offline copy or a download. It accepts only the official release
+  (pinned SHA-256 and MD5, and a hash over its files if repacked), requires the four
+  attacks and a test crack to work for each flamejob account, and otherwise puts the
+  old hashcat back. `--bundle` makes an offline copy; `--check` tests an install.
+  Releases attach the bundle, and the server and agent packages include the script.
+- **`fj-agent check-hashcat`** says whether a hashcat can run everything flamejob
+  offers, and what is wrong if not.
+- `GET /agents` returns each connected agent's `hashcat_version`; the dashboard shows
+  it when you point at the agent's name.
+- `fj job submit --wordlist2`, for `-a 1`, `-a 12` and `-a 13`.
 - **Every hashcat hash type in the submit form.** The list of 16 types plus
   "Other" is now a search box over all 473 types of hashcat 6.2.6, by name or
   number. A number that isn't listed still works. `GET /hash-types` returns the
@@ -41,6 +81,16 @@ No migration. The agents do not need upgrading for these.
   The new job would run without it, which used to happen silently.
 
 ### Changed
+- PCFG, PRINCE and token mask jobs run only on agents with the hashcat release that
+  sized the job, because their order of guesses can change between releases.
+- A PRINCE job on a fast hash with a large wordlist has no size hashcat can state for
+  the GPU. flamejob then builds the guesses on the CPU (`-S`): slower, but complete.
+- `-j`/`-k` are allowed with `-a 12`, `--increment` with `-a 13`, and custom charsets
+  with `-a 4`, `-a 12` and `-a 13`.
+- The Docker image defaults to `FJ_SCHEDULER__RUNNER=remote`; it has no hashcat, so its
+  local runner could never work.
+- An agent the server refuses now exits with an error, so systemd starts it again once
+  the cause is fixed.
 - The submit form no longer starts on MD5: a job needs a hash type that was
   detected or chosen (a full command's `-m` counts).
 - `PATCH /jobs/{id}`: `priority` is now optional; send `name`, `priority` or both.
@@ -48,6 +98,8 @@ No migration. The agents do not need upgrading for these.
   out of view.
 
 ### Fixed
+- Two keyspace probes at once on one agent could fail with "Already an instance
+  running". Each now has its own session.
 - AES Kerberos tickets (`$krb5tgs$17$`, `$18$`) were detected as 13100, the RC4
   type. They are now 19600 and 19700.
 - **Running a full-custom job again with changes ran the original command.** A new
