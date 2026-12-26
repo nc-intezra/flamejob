@@ -104,6 +104,11 @@ pub struct RunHandle {
 pub trait Runner: Send + Sync {
     async fn keyspace(&self, task: &RunnerTask) -> Result<u64>;
     async fn start(&self, task: &RunnerTask, tx: StatusSink) -> Result<RunHandle>;
+
+    /// Called before each chunk of a job. On the first one, a runner that remembers
+    /// cracks between jobs adds those that apply to this job to the chunk's results,
+    /// because hashcat skips them without reporting them.
+    async fn add_known(&self, _job_id: uuid::Uuid, _task: &RunnerTask) {}
     async fn pause(&self, handle: &RunHandle) -> Result<()>;
     async fn resume(&self, handle: &RunHandle) -> Result<()>;
     async fn cancel(&self, handle: &RunHandle) -> Result<()>;

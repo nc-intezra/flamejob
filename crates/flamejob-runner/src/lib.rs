@@ -1,7 +1,7 @@
 //! flamejob-runner: drives the hashcat binary as a subprocess and parses its
 //! `--status-json` output into StatusUpdate samples. The LocalRunner keeps a
 //! registry of live child processes so a task can be cancelled.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -33,6 +33,8 @@ pub struct LocalRunner {
     /// independent; this bounds contention on the local GPUs.
     parallelism: usize,
     children: Arc<Mutex<HashMap<Uuid, Child>>>,
+    /// Jobs whose already-cracked hashes have been reported (`add_known`).
+    known_done: Mutex<HashSet<Uuid>>,
 }
 
 impl LocalRunner {
@@ -48,6 +50,7 @@ impl LocalRunner {
             data_dir: data_dir.into(),
             parallelism: parallelism.max(1),
             children: Arc::new(Mutex::new(HashMap::new())),
+            known_done: Mutex::new(HashSet::new()),
         }
     }
 
@@ -89,6 +92,22 @@ pub fn build_keyspace_args(task: &RunnerTask) -> Vec<String> {
     }
     args.extend(task.extra_args.iter().cloned());
     args
+}
+
+/// Arguments that make hashcat write the hashes of a task it has already cracked to
+/// the task's outfile. The job's own flags are about the search and don't apply.
+pub fn build_known_args(task: &RunnerTask, paths: &RunnerPaths) -> Vec<String> {
+    vec![
+        "--show".into(),
+        "-m".into(),
+        task.hash_type.to_string(),
+        task.hash_file.clone(),
+        format!("--session={}-known", task.task_id),
+        format!("--potfile-path={}", paths.potfile.display()),
+        format!("--outfile={}", paths.outfile.display()),
+        "--outfile-format=1,2".into(),
+        "--quiet".into(),
+    ]
 }
 
 /// Build the hashcat argument vector for a task. Pure and unit-testable.
@@ -291,6 +310,29 @@ impl Runner for LocalRunner {
                 msg.unwrap_or_default()
             ))
         })
+    }
+
+    async fn add_known(&self, job_id: Uuid, task: &RunnerTask) {
+        let paths = self.paths_for(task.task_id);
+        if !self.known_done.lock().await.insert(job_id) || !paths.potfile.exists() {
+            return;
+        }
+        if let Some(dir) = paths.outfile.parent() {
+            let _ = tokio::fs::create_dir_all(dir).await;
+        }
+        // Failing here loses nothing that was not lost before; the chunk still runs.
+        let run = Command::new(&self.hashcat_bin)
+            .args(build_known_args(task, &paths))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(600), run).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!(%job_id, "could not look up hashes cracked in earlier jobs");
+        }
     }
 
     async fn start(&self, task: &RunnerTask, tx: StatusSink) -> Result<RunHandle> {

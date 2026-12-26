@@ -4,6 +4,7 @@ use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use chrono::{Duration, Utc};
+use flamejob_api::KeyScope;
 use flamejob_core::{roles_have, Capability, Role};
 use jsonwebtoken::{decode, encode, Algorithm, Header, Validation};
 use rand::rngs::OsRng;
@@ -57,6 +58,10 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// The caller of an ordinary route: signed in, or using a `full` API key. Limited
+/// keys are refused here, so a route is closed to them unless it asks for
+/// [`Access`] instead.
+#[derive(Clone)]
 pub struct AuthUser {
     pub id: Uuid,
     pub username: String,
@@ -84,8 +89,86 @@ impl AuthUser {
     }
 }
 
+/// The caller of a route that limited keys may use.
+pub struct Access {
+    pub user: AuthUser,
+    pub scope: KeyScope,
+    /// The API key used, if any (for the audit log).
+    pub key_id: Option<Uuid>,
+    key_sees_sensitive: bool,
+}
+
+impl Access {
+    /// Allow a key limited to `scope`, or anyone with full access; either way the
+    /// person behind it must hold the capability today.
+    pub fn require(&self, scope: KeyScope, cap: Capability) -> Result<(), AppError> {
+        if self.scope != KeyScope::Full && self.scope != scope {
+            return Err(wrong_scope(self.scope));
+        }
+        self.user.require(cap)
+    }
+
+    /// Whether to include hashlists marked sensitive. Left out unless the key was
+    /// made to see them; someone with full access has to ask.
+    pub fn sensitive(&self, asked: Option<bool>) -> Result<bool, AppError> {
+        let allowed = self.scope == KeyScope::Full || self.key_sees_sensitive;
+        match asked {
+            Some(true) if !allowed => Err(AppError::Forbidden(
+                "this key may not see hashlists marked sensitive".into(),
+            )),
+            Some(asked) => Ok(asked),
+            None => Ok(self.key_sees_sensitive),
+        }
+    }
+}
+
+pub fn scope_name(scope: KeyScope) -> &'static str {
+    match scope {
+        KeyScope::Full => "full",
+        KeyScope::Status => "status",
+        KeyScope::Results => "results",
+        KeyScope::Submit => "submit",
+    }
+}
+
+/// `None` for a scope this version doesn't know: the key is then refused.
+pub fn parse_scope(s: &str) -> Option<KeyScope> {
+    match s {
+        "full" => Some(KeyScope::Full),
+        "status" => Some(KeyScope::Status),
+        "results" => Some(KeyScope::Results),
+        "submit" => Some(KeyScope::Submit),
+        _ => None,
+    }
+}
+
+fn wrong_scope(scope: KeyScope) -> AppError {
+    AppError::Forbidden(match scope {
+        KeyScope::Status => "this API key only reads job status (GET /status/jobs)".into(),
+        KeyScope::Results => "this API key only reads found passwords (GET /results/feed)".into(),
+        KeyScope::Submit => "this API key only sends in hashes and files (POST /intake/...)".into(),
+        KeyScope::Full => "not allowed with this API key".into(),
+    })
+}
+
 #[axum::async_trait]
 impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let access = Access::from_request_parts(parts, state).await?;
+        if access.scope != KeyScope::Full {
+            return Err(wrong_scope(access.scope));
+        }
+        Ok(access.user)
+    }
+}
+
+#[axum::async_trait]
+impl FromRequestParts<AppState> for Access {
     type Rejection = AppError;
 
     async fn from_request_parts(
@@ -107,10 +190,15 @@ impl FromRequestParts<AppState> for AuthUser {
         let data = decode::<Claims>(token, &state.decode_key, &Validation::new(Algorithm::HS256))
             .map_err(|e| AppError::Unauthorized(e.to_string()))?;
         let c = data.claims;
-        Ok(AuthUser {
-            id: c.sub,
-            username: c.username,
-            roles: c.roles,
+        Ok(Access {
+            user: AuthUser {
+                id: c.sub,
+                username: c.username,
+                roles: c.roles,
+            },
+            scope: KeyScope::Full,
+            key_id: None,
+            key_sees_sensitive: false,
         })
     }
 }
@@ -124,10 +212,10 @@ pub fn api_key_hash(key: &str) -> String {
 
 /// Resolve an `fj_…` API key to its user, enforcing revocation/expiry, and stamp
 /// its last-used time. Roles are loaded live, so role changes take effect at once.
-async fn authenticate_api_key(state: &AppState, token: &str) -> Result<AuthUser, AppError> {
+async fn authenticate_api_key(state: &AppState, token: &str) -> Result<Access, AppError> {
     let hash = api_key_hash(token);
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT u.id, u.username FROM api_keys k JOIN users u ON u.id = k.user_id \
+    let row: Option<(Uuid, String, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT u.id, u.username, k.id, k.scope, k.include_sensitive FROM api_keys k JOIN users u ON u.id = k.user_id \
          WHERE k.key_hash = $1 AND NOT k.revoked AND NOT u.disabled \
            AND (k.expires_at IS NULL OR k.expires_at > now())",
     )
@@ -135,17 +223,25 @@ async fn authenticate_api_key(state: &AppState, token: &str) -> Result<AuthUser,
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?;
-    let (id, username) = row.ok_or_else(|| AppError::Unauthorized("invalid API key".into()))?;
+    let (id, username, key_id, scope, key_sees_sensitive) =
+        row.ok_or_else(|| AppError::Unauthorized("invalid API key".into()))?;
+    let scope =
+        parse_scope(&scope).ok_or_else(|| AppError::Unauthorized("invalid API key".into()))?;
     // Best-effort usage stamp; a failure here must not block the request.
     let _ = sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE key_hash = $1")
         .bind(&hash)
         .execute(&state.db)
         .await;
     let roles = load_roles_for(state, id).await;
-    Ok(AuthUser {
-        id,
-        username,
-        roles,
+    Ok(Access {
+        user: AuthUser {
+            id,
+            username,
+            roles,
+        },
+        scope,
+        key_id: Some(key_id),
+        key_sees_sensitive,
     })
 }
 

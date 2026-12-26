@@ -39,7 +39,7 @@ pub fn spawn(state: crate::state::AppState) {
                 return;
             }
         };
-        let app = router(page);
+        let app = router(&state, page);
         match (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref()) {
             (Some(cert), Some(key)) => match RustlsConfig::from_pem_file(cert, key).await {
                 Ok(tls) => {
@@ -65,9 +65,9 @@ pub fn spawn(state: crate::state::AppState) {
     });
 }
 
-fn router(page: Arc<str>) -> Router {
+fn router(state: &crate::state::AppState, page: Arc<str>) -> Router {
     let index = page.clone();
-    Router::new()
+    let app = Router::new()
         .route(
             "/",
             get(move || {
@@ -75,7 +75,12 @@ fn router(page: Arc<str>) -> Router {
                 async move { Html(index.to_string()) }
             }),
         )
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { "ok" }));
+    if state.cfg.web.next_ui {
+        app.merge(crate::web_next::router(state.clone()))
+    } else {
+        app
+    }
 }
 
 /// Manage the optional HTTPS dashboard listener on `[web].https_bind` (default
@@ -109,7 +114,7 @@ async fn site_https_manager(state: crate::state::AppState, page: Arc<str>) {
                         match axum_server::from_tcp_rustls(listener, tls) {
                             Ok(server) => {
                                 let h: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
-                                let app = router(page.clone());
+                                let app = router(&state, page.clone());
                                 state.tls_listening.store(true, Ordering::Relaxed);
                                 tracing::info!(%addr, "flamejob dashboard HTTPS listening (sitewide settings)");
                                 let listening = state.tls_listening.clone();

@@ -52,6 +52,10 @@ pub struct AgentInfo {
     /// reconnected since. Lets the dashboard show an OS-specific status icon.
     #[serde(default)]
     pub os: Option<String>,
+    /// Whether the agent is connected right now. `status` alone can't say: `error`
+    /// covers both a connected agent with a problem and a revoked one.
+    #[serde(default)]
+    pub connected: bool,
 }
 
 // ---- WebSocket task protocol ----
@@ -63,6 +67,10 @@ pub struct AgentInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub task_id: Uuid,
+    /// The job this chunk belongs to. On its first chunk of a job, the agent also
+    /// reports hashes it had cracked before, which hashcat itself skips silently.
+    #[serde(default)]
+    pub job_id: Option<Uuid>,
     pub hash_type: i32,
     pub attack_mode: i16,
     /// Raw `hash` or `hash:salt` lines.

@@ -411,6 +411,9 @@ impl Scheduler {
         attack_mode: i16,
         config: serde_json::Value,
     ) -> anyhow::Result<()> {
+        if let Err(e) = crate::found::reuse_known(&self.state, hashlist_id).await {
+            tracing::warn!(%job_id, error = %e, "could not look up known passwords");
+        }
         let inputs = Arc::new(
             self.prepare_inputs(job_id, hashlist_id, attack_mode, config)
                 .await?,
@@ -453,11 +456,16 @@ impl Scheduler {
         }
 
         self.sizing_failures.lock().await.remove(&job_id);
+        let total = inputs.total_keyspace;
         self.inputs.lock().await.insert(job_id, inputs);
-        sqlx::query("UPDATE jobs SET state = 'running', started_at = now() WHERE id = $1")
-            .bind(job_id)
-            .execute(&self.state.db)
-            .await?;
+        sqlx::query(
+            "UPDATE jobs SET state = 'running', started_at = now(), total_keyspace = $2 \
+             WHERE id = $1",
+        )
+        .bind(job_id)
+        .bind(total)
+        .execute(&self.state.db)
+        .await?;
         self.state.publish(Event::JobUpdated {
             job_id,
             state: JobState::Running,
@@ -1165,6 +1173,7 @@ impl Scheduler {
             pinned_agent_id,
             allowed_agents,
         };
+        self.runner.add_known(job_id, &task).await;
         let (tx, rx) = mpsc::channel(64);
         match self.runner.start(&task, tx).await {
             Ok(handle) => {
@@ -1764,7 +1773,15 @@ impl Scheduler {
                 .fetch_all(&self.state.db)
                 .await
                 .ok()?;
-        // Overall progress = done keyspace / total keyspace across all chunks.
+        let whole: Option<i64> =
+            sqlx::query_scalar("SELECT total_keyspace FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(&self.state.db)
+                .await
+                .ok()?
+                .flatten();
+        // Overall progress = done keyspace / the job's whole keyspace. The chunks
+        // add up to less than that until the last one has been handed out.
         let prog = self.progress.lock().await;
         let mut total = 0f64;
         let mut done = 0f64;
@@ -1782,6 +1799,7 @@ impl Scheduler {
             }
         }
         drop(prog);
+        let total = total.max(whole.unwrap_or(0) as f64);
         if total <= 0.0 {
             return None;
         }
@@ -2005,33 +2023,15 @@ impl Scheduler {
             .bind(job_id)
             .fetch_one(&self.state.db)
             .await?;
-        for line in content.lines() {
-            let line = line.trim();
-            let Some((hash, plain)) = line.rsplit_once(':') else {
-                continue;
-            };
-            let ct = self.state.cipher.encrypt(plain.as_bytes());
-            let _ = sqlx::query(
-                "UPDATE hashes SET plain = $1, cracked_at = now() \
-                 WHERE hashlist_id = $2 AND hash = $3 AND plain IS NULL",
-            )
-            .bind(ct)
-            .bind(hashlist_id)
-            .bind(hash)
-            .execute(&self.state.db)
-            .await;
+        // Not trimmed: a password can end in a space.
+        let items: Vec<(&str, &str)> = content.lines().filter_map(|l| l.rsplit_once(':')).collect();
+        crate::found::record(&self.state, hashlist_id, &items).await;
+        for (hash, _) in items {
             self.state.publish(Event::HashCracked {
                 hashlist_id,
                 hash: hash.to_string(),
             });
         }
-        let _ = sqlx::query(
-            "UPDATE hashlists SET cracked = \
-             (SELECT count(*) FROM hashes WHERE hashlist_id = $1 AND plain IS NOT NULL) WHERE id = $1",
-        )
-        .bind(hashlist_id)
-        .execute(&self.state.db)
-        .await;
         Ok(())
     }
 

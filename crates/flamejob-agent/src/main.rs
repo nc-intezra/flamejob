@@ -738,6 +738,9 @@ async fn run_task(
         }
     };
     let rt = runner_task(&task, &data_dir, primary, secondary, rules);
+    if let Some(job_id) = task.job_id {
+        runner.add_known(job_id, &rt).await;
+    }
     let (tx, mut rx) = mpsc::channel(64);
     let handle = match runner.start(&rt, tx).await {
         Ok(h) => h,
@@ -827,7 +830,8 @@ async fn run_task(
     if let Ok(content) = tokio::fs::read_to_string(&outfile).await {
         let items: Vec<CrackedItem> = content
             .lines()
-            .filter_map(|l| l.trim().rsplit_once(':'))
+            // Not trimmed: a password can end in a space.
+            .filter_map(|l| l.rsplit_once(':'))
             .map(|(hash, plain)| CrackedItem {
                 hash: hash.to_string(),
                 plain: plain.to_string(),

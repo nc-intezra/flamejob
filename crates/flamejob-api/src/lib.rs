@@ -1,7 +1,7 @@
 //! flamejob-api: the wire contract. Every DTO derives `ToSchema`; `ApiDoc`
 //! aggregates them so the OpenAPI document is generated from these types.
 use chrono::{DateTime, Utc};
-use flamejob_core::{JobState, Role, TaskState};
+use flamejob_core::{Capability, JobState, Role, TaskState};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -28,6 +28,12 @@ pub struct MeResponse {
     pub username: String,
     #[schema(value_type = Vec<String>)]
     pub roles: Vec<Role>,
+    /// What those roles allow, so a client can hide what the user can't do
+    /// without keeping its own copy of the role table. Empty when talking to a
+    /// server older than this field.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub capabilities: Vec<Capability>,
 }
 
 /// Which argument-composition mode produced this job's config. `Structured`
@@ -249,6 +255,13 @@ pub struct JobView {
     /// second fetch (full lineage is served by `GET /jobs/{id}/lineage`).
     #[serde(default)]
     pub parent_job_id: Option<Uuid>,
+    /// User name of whoever started the job.
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 /// A finished job as shown in the dashboard's "Completed" tab. Covers jobs that
@@ -279,6 +292,9 @@ pub struct JobHistoryView {
     /// `true` when the job has been cleared from the live queue and now exists
     /// only in `job_history`; `false` while it is still a terminal live job.
     pub archived: bool,
+    /// User name of whoever started the job.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -548,8 +564,12 @@ pub struct DirectoryConfigUpdate {
     pub clear_bind_password: bool,
     pub user_filter: String,
     pub login_attributes: Vec<String>,
+    /// CA certificates (PEM) to trust. Blank/omitted keeps the stored bundle; set
+    /// `clear_ca_bundle` to remove it.
     #[serde(default)]
     pub ca_bundle_pem: Option<String>,
+    #[serde(default)]
+    pub clear_ca_bundle: bool,
     pub verify_hostname: bool,
     pub allow_insecure_tls: bool,
     pub plaintext_ack: bool,
@@ -797,6 +817,10 @@ pub struct LineageEntry {
     pub attack_mode: i16,
     /// Compact key-config summary (mask / resource presence), for the UI.
     pub config_summary: String,
+    /// The mask, exactly as submitted. (`config_summary` can't be split on spaces to
+    /// get it back: a mask may contain them.)
+    #[serde(default)]
+    pub mask: Option<String>,
     /// The rule files this job runs, in order (empty for none).
     #[serde(default)]
     pub rule_file_ids: Vec<Uuid>,
@@ -913,6 +937,21 @@ pub struct DeviceView {
     pub hashrate: i64,
 }
 
+/// What an API key may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyScope {
+    /// Everything its owner's roles allow.
+    #[default]
+    Full,
+    /// `GET /status/jobs` and nothing else. Never returns passwords or hashes.
+    Status,
+    /// `GET /results/feed` and nothing else.
+    Results,
+    /// `POST /intake/hashes` and `POST /intake/files`, and nothing else.
+    Submit,
+}
+
 /// Request to mint a new API key.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyCreate {
@@ -922,6 +961,13 @@ pub struct ApiKeyCreate {
     /// never expires and must be revoked to disable.
     #[serde(default)]
     pub expires_in_days: Option<i64>,
+    #[serde(default)]
+    pub scope: KeyScope,
+    /// Whether a limited key sees hashlists marked sensitive. Left out: yes for
+    /// `results` (a pipeline needs every password), no for `status` (an assistant may
+    /// use an outside AI model). Has no meaning for the other scopes.
+    #[serde(default)]
+    pub include_sensitive: Option<bool>,
 }
 
 /// A key as listed to its owner — never includes the secret.
@@ -935,6 +981,10 @@ pub struct ApiKeyView {
     pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked: bool,
+    #[serde(default)]
+    pub scope: KeyScope,
+    #[serde(default)]
+    pub include_sensitive: bool,
 }
 
 /// Response to key creation — the only time the full secret is returned.
@@ -946,6 +996,99 @@ pub struct ApiKeyCreated {
     /// The full secret (`fj_…`). Shown once; store it now, it cannot be recovered.
     pub key: String,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// A job's status for people and programs that ask from outside flamejob, such as a
+/// chat assistant (`GET /status/jobs`). Counts only: no passwords, hashes, commands
+/// or file names.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct JobStatusView {
+    pub id: Uuid,
+    pub name: String,
+    pub owner: String,
+    #[schema(value_type = String)]
+    pub state: JobState,
+    /// Share of the whole search that is done, 0 to 1.
+    pub progress: f64,
+    pub est_completion: Option<DateTime<Utc>>,
+    /// Passwords found in the job's hashlist, by this or any other job.
+    pub found: i32,
+    /// Hashes in the hashlist.
+    pub total: i32,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// For a failed job, the likely cause in a few words.
+    pub failure: Option<String>,
+    /// The above as one or two plain sentences, ready to repeat to a person.
+    pub summary: String,
+}
+
+/// How to read `FoundPassword::password`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordEncoding {
+    /// The password itself.
+    Text,
+    /// The password's bytes in hexadecimal: it is not plain UTF-8 text, or hashcat
+    /// reported it as `$HEX[...]`.
+    Hex,
+    /// Stored, but this server's key can't decrypt it. `password` is null.
+    Unreadable,
+}
+
+/// One found password in `GET /results/feed`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FoundPassword {
+    /// Stable and unique: use it to drop repeats.
+    pub id: i64,
+    pub hashlist_id: Uuid,
+    pub hashlist_name: String,
+    /// hashcat's `-m` number.
+    pub hash_type: i32,
+    pub sensitive: bool,
+    pub hash: String,
+    pub salt: Option<String>,
+    pub password: Option<String>,
+    pub encoding: PasswordEncoding,
+    pub found_at: DateTime<Utc>,
+}
+
+/// What `POST /intake/hashes` did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IntakeResult {
+    /// The new hashlist. The same id is on its passwords in `GET /results/feed`.
+    pub hashlist_id: Uuid,
+    pub hashlist_name: String,
+    pub hash_type: i32,
+    /// Hashes stored.
+    pub total: i32,
+    /// Of those, passwords flamejob already knew.
+    pub found: i32,
+    /// The job that was started, when the request had a `command`.
+    pub job_id: Option<Uuid>,
+    /// True when this Idempotency-Key was seen before: this is what the first request
+    /// made, and nothing was added.
+    pub repeated: bool,
+}
+
+/// What `POST /intake/files` did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IntakeFile {
+    pub file: FileView,
+    /// True when the same file, by name and content, was already here.
+    pub repeated: bool,
+}
+
+/// A page of `GET /results/feed`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResultsPage {
+    pub items: Vec<FoundPassword>,
+    /// Send this as `cursor` next time. Null only when nothing has ever been
+    /// returned: ask again without a cursor.
+    pub next_cursor: Option<String>,
+    /// More is ready now, so ask again without waiting.
+    pub has_more: bool,
 }
 
 /// One historical telemetry sample for a device, from `metric_samples`.
