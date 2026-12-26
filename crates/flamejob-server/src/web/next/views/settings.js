@@ -20,20 +20,21 @@ const SCOPES = [
   { value: "full", title: "Everything I can do", short: "Everything", text: "For the command line and your own scripts." },
   { value: "status", title: "Only read job status", short: "Job status only", text: "For a chat assistant or bot that answers “how far along is my job?”. Never shows passwords or hashes." },
   { value: "results", title: "Only collect found passwords", short: "Found passwords only", text: "For a data pipeline such as NiFi. It can't start jobs or change anything." },
+  { value: "submit", title: "Only send in hashes and files", short: "Sending in only", text: "For a data pipeline such as NiFi. It can add hashes, wordlists and rules, and start jobs on the hashes it adds. It can't read anything back." },
 ];
 function Keys() {
   const { can } = useSession();
   const keys = useLive("/auth/api-keys");
   const [name, setName] = useState(""), [days, setDays] = useState("365"), [scope, setScope] = useState("full"), [sensitive, setSensitive] = useState(false), [made, setMade] = useState(null), [gone, setGone] = useState(null);
-  const act = useAction(async () => { setMade(await api.post("/auth/api-keys", { name: name.trim(), expires_in_days: Number(days), scope, include_sensitive: scope !== "full" && sensitive })); setName(""); refresh("/auth/api-keys"); });
+  const act = useAction(async () => { setMade(await api.post("/auth/api-keys", { name: name.trim(), expires_in_days: Number(days), scope, include_sensitive: sensitive })); setName(""); refresh("/auth/api-keys"); });
   const state = (k) => (k.revoked ? "Revoked" : k.expires_at && new Date(k.expires_at) < Date.now() ? "Expired" : k.expires_at ? `Until ${day(k.expires_at)}` : "Never expires");
   return html`<${Section} title="API keys" intro="A key lets a program act as you. Give it only what it needs: it can never do more than your role allows."
       actions=${html`<a class="btn" href="/api/docs" target="_blank" rel="noopener">API reference</a>`}><div class="stack">
     <form class="fields" onSubmit=${(e) => { e.preventDefault(); act.run(); }}>
       <${Field} label="What is it for?"><input maxlength="64" placeholder="Laptop command line" value=${name} onInput=${(e) => setName(e.currentTarget.value)} /><//>
       <${Field} label="Works for"><select value=${days} onChange=${(e) => setDays(e.currentTarget.value)}><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="0">Always, until revoked</option></select><//>
-      <div class="is-full"><${Choices} legend="What may it do?" value=${scope} onChange=${setScope} options=${SCOPES.filter((s) => s.value !== "results" || can("view_plaintext")).map((s) => ({ ...s,
-        body: s.value !== "full" && html`<${Check} label="Include hashlists marked sensitive" hint=${s.value === "status" ? "Without this, their jobs are left out of every answer. Leave it off when the assistant uses an outside AI model." : "Without this, their passwords are left out."} checked=${sensitive} onChange=${setSensitive} />` }))} /></div>
+      <div class="is-full"><${Choices} legend="What may it do?" value=${scope} onChange=${(s) => { setScope(s); setSensitive(s === "results"); }} options=${SCOPES.filter((s) => can({ results: "view_plaintext", submit: "ingest" }[s.value] || "view_jobs")).map((s) => ({ ...s,
+        body: ["status", "results"].includes(s.value) && html`<${Check} label="Include hashlists marked sensitive" hint=${s.value === "status" ? "Tick this for an assistant on your own hardware. Leave it off if it uses an outside AI model: their jobs are then left out of every answer." : "Without this, their passwords are left out."} checked=${sensitive} onChange=${setSensitive} />` }))} /></div>
       <div class="is-full"><${Button} type="submit" busy=${act.busy} disabled=${!name.trim()}>Create key<//></div></form>
     <${Problem} error=${act.error} />
     ${made && html`<div class="secret" role="status"><p><b>Copy the key for ${made.name} now.</b> It is not shown again.</p><code>${made.key}</code><div class="actions"><${Copy} text=${made.key} label="Copy key" /><${Button} onClick=${() => setMade(null)}>I have saved it<//></div></div>`}

@@ -1,12 +1,16 @@
 # Connecting other systems
 
-Two endpoints are made for other systems. Each has its own kind of API key that can do
-nothing else, so a leaked key exposes only that.
+These endpoints are made for other systems. Each purpose has its own kind of API key that
+can do nothing else, so a leaked key exposes only that.
 
 | For | Endpoint | Key scope | The key's owner needs |
 |---|---|---|---|
 | Asking how a job is going (chat assistant, bot) | `GET /status/jobs` | `status` | any role |
 | Collecting found passwords (Apache NiFi, scripts) | `GET /results/feed` | `results` | operator or superadmin |
+| Sending in hashes, wordlists and rules (Apache NiFi, scripts) | `POST /intake/hashes`, `POST /intake/files` | `submit` | operator or superadmin |
+
+NiFi can use flamejob both ways: as a destination, as a source, or in one flow that sends
+hashes in and collects their passwords. Give it one key for each direction.
 
 **Make a key** in the 3.0 interface under **Settings → You → API keys**, or:
 
@@ -19,9 +23,10 @@ curl -X POST https://flamejob.example:8443/auth/api-keys \
 Send it as `Authorization: Bearer fj_…`. A key stops working when its owner loses the
 role it needs. For a system that must outlive a person, use an account made for it.
 
-**Sensitive hashlists** are left out of both, without saying so. To include them, make
-the key with `"include_sensitive": true`. Do that only for systems that stay on your
-network.
+**Sensitive hashlists.** A `results` key includes them unless it was made with
+`"include_sensitive": false`. A `status` key leaves them out, without saying so, unless it
+was made with `"include_sensitive": true`: do that for an assistant whose AI model runs on
+your own hardware, not for one that uses an outside model.
 
 ## Job status
 
@@ -74,11 +79,64 @@ GET /results/feed?limit=1000&cursor=<next_cursor from the last page>
 - If a hashlist stops being sensitive, read it once with `?hashlist_id=…` and no cursor.
 - Every read that returns passwords is in `audit_events` as `results.export`.
 
-> **Not every crack reaches flamejob yet.** On hashcat before 8.0, Wi-Fi (22000) results
-> and hashes imported in upper case are found but not recorded, because hashcat prints
-> the hash differently from the imported line. The feed can only return what is recorded.
+> **Update the agents too.** Up to v2.7.4 some passwords were found but never recorded:
+> hashes imported in upper case, NTLM lines in pwdump form, Wi-Fi hashes on hashcat before
+> 8.0, and hashes an agent had cracked in an earlier job. The server now records all of
+> these. For the last kind the agent must be updated as well. To recover ones already
+> lost, run the job again. If a crack still matches no line, the server logs a warning and
+> counts it in `flamejob_unmatched_cracks_total`.
 
-### Apache NiFi
+## Sending hashes in
+
+```
+POST /intake/hashes?name=intranet.txt&command=-m 1000 -a 0 rockyou.txt -r best64.rule
+Idempotency-Key: 7f0c…
+
+8846f7eaee8fb117ad06bdd830b7586c
+…
+```
+
+The body is the hashes, one per line, up to 8 GiB. The request makes a hashlist and, with
+`command`, starts a job on it.
+
+| Parameter | Meaning |
+|---|---|
+| `name` | What to call the hashlist, and the job unless `job_name` is given |
+| `hash_type` | hashcat's `-m` number. Not needed when the command has `-m`, or when the hashes leave no doubt. Many do: 32 hex characters can be MD5 or NTLM, so say which. |
+| `command` | The hashcat command without the hash file. Name uploaded files by file name. Left out: the hashes are only stored. |
+| `sensitive` | `true` keeps the hashlist off cloud machines |
+| `job_name`, `priority` | Optional. Lower priority numbers run first (default 100). |
+
+```json
+{ "hashlist_id": "…", "hashlist_name": "intranet.txt", "hash_type": 1000,
+  "total": 38, "found": 2, "job_id": "…", "repeated": false }
+```
+
+- `hashlist_id` is on every password in the results feed: use it to match answers to what
+  you sent.
+- `found` counts passwords flamejob already knew from other hashlists of the same type.
+- **Send an `Idempotency-Key`** and repeating a request is safe: the same key returns the
+  same hashlist and job, with `repeated: true`. Keys are remembered for 30 days, per user.
+  Without one, a repeat makes a second hashlist.
+
+| Answer | Do |
+|---|---|
+| 201, 200 | Done |
+| 409 | The same key is being handled right now. Repeat in a moment. |
+| 429 | The owner's job limit is reached. The hashes are stored; repeat to start the job. |
+| 5xx, or no answer | Repeat |
+| 400, 401, 403 | Repeating won't help. `detail` says why. |
+
+**Wordlists and rules:** `POST /intake/files?name=rockyou.txt&kind=wordlist` (or
+`kind=rule`), with the file as the body. Sending the same file again changes nothing. A
+different file under a name that is taken gets 409, because commands find files by name.
+
+A `submit` key can add hashes and files and start jobs on the hashes it adds. It reads
+nothing back except the answers above.
+
+## Apache NiFi
+
+### flamejob as a source
 
 A flow that keeps the cursor in the processor's state:
 
@@ -95,10 +153,30 @@ A flow that keeps the cursor in the processor's state:
 4. After the destination succeeds, store `next_cursor` (**PutDistributedMapCache**, read
    back with **FetchDistributedMapCache** before step 1).
 
-FlowFile content holds the passwords and NiFi writes it to disk. Encrypt the content
-repository and turn off content archiving for this flow's NiFi. These steps have not been
-run against a real NiFi; the endpoint has been tested with a polling client.
+### flamejob as a destination
 
-**NiFi sending hashes to flamejob** needs no new endpoint: `POST /hashlists`,
-`POST /hashlists/{id}/hashes`, then `POST /jobs`. It needs a `full` key of an operator
-account today.
+1. Any source that ends in one FlowFile per hashlist, with one hash per line as content.
+2. **InvokeHTTP**:
+   - *HTTP Method* `POST`, *Request Content-Type* `text/plain`
+   - *HTTP URL*
+     `https://flamejob.example:8443/intake/hashes?name=${filename:urlEncode()}&command=${flamejob.command:urlEncode()}`
+   - Dynamic properties, which become headers:
+     `Authorization` = `Bearer #{flamejob.submit.key}` and `Idempotency-Key` = `${uuid}`
+   - *Socket Read Timeout* of a few minutes for large lists
+3. Relationships: **Response** carries the JSON above. Send **Retry** (5xx) and **Failure**
+   (no answer) back to the processor. **No Retry** holds every 4xx, including 409 and 429:
+   put **RouteOnAttribute** after it, and send
+   `${invokehttp.status.code:equals(409):or(${invokehttp.status.code:equals(429)})}` back as
+   well, with a penalty.
+4. If you split or merge after a failure the FlowFile gets a new `uuid`. Then set your own
+   attribute once, before step 2, and use that as the key.
+
+To follow one batch to its end, keep `hashlist_id` from the response and collect with
+`/results/feed?hashlist_id=…`, or match it in the general feed.
+
+### Before you go live
+
+FlowFile content holds hashes and passwords and NiFi writes it to disk. Encrypt the content
+repository and turn off content archiving for this flow's NiFi. These steps have not been
+run against a real NiFi. The endpoints were tested with a client that sends what
+InvokeHTTP sends, including lost answers and repeats.

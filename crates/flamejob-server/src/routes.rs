@@ -175,6 +175,8 @@ pub fn api_router(state: AppState) -> Router {
         .route("/events", get(events))
         .route("/status/jobs", get(crate::integrations::job_status))
         .route("/results/feed", get(crate::integrations::results_feed))
+        .route("/intake/hashes", post(crate::intake::hashes))
+        .route("/intake/files", post(crate::intake::files))
         .route("/admin/users", post(create_user))
         .with_state(state)
 }
@@ -339,9 +341,11 @@ async fn create_api_key(
     let days = body.expires_in_days.unwrap_or(365);
     let expires_at = (days > 0).then(|| Utc::now() + chrono::Duration::days(days));
     let (secret, prefix, hash) = generate_api_key();
-    if body.scope == KeyScope::Results {
-        // A key can't do more than its owner, so one that could never work is a mistake.
-        auth.require(Capability::ViewPlaintext)?;
+    // A key can't do more than its owner, so one that could never work is a mistake.
+    match body.scope {
+        KeyScope::Results => auth.require(Capability::ViewPlaintext)?,
+        KeyScope::Submit => auth.require(Capability::Ingest)?,
+        KeyScope::Full | KeyScope::Status => {}
     }
     let scope = auth::scope_name(body.scope);
     let id: Uuid = sqlx::query_scalar(
@@ -354,7 +358,11 @@ async fn create_api_key(
     .bind(&hash)
     .bind(expires_at)
     .bind(scope)
-    .bind(body.include_sensitive && body.scope != KeyScope::Full)
+    .bind(match body.scope {
+        KeyScope::Results => body.include_sensitive.unwrap_or(true),
+        KeyScope::Status => body.include_sensitive.unwrap_or(false),
+        KeyScope::Full | KeyScope::Submit => false,
+    })
     .fetch_one(&state.db)
     .await?;
     Ok(Json(ApiKeyCreated {
@@ -525,7 +533,7 @@ async fn create_job(
 /// with lineage columns, migration 0014), publishes, and returns the JobView.
 /// The caller has ALREADY checked `SubmitJobs`.
 #[allow(clippy::too_many_arguments)]
-async fn submit_job_core(
+pub(crate) async fn submit_job_core(
     state: &AppState,
     auth: &AuthUser,
     name: String,
@@ -1253,7 +1261,7 @@ async fn resolve_resource(
 
 /// Resolve a reference to a single file id, turning anything but a clean hit
 /// into a `400` with actionable guidance. Used at submit time.
-async fn resolve_one(
+pub(crate) async fn resolve_one(
     db: &flamejob_db::Db,
     rref: &crate::hcargs::ResourceRef,
     kind: &str,
@@ -2390,6 +2398,56 @@ const MAX_HASH_UPLOAD: usize = 8 * 1024 * 1024 * 1024; // 8 GiB
 /// Rows per INSERT (Postgres caps bind params at 65535; 2 per row).
 const HASH_INSERT_BATCH: usize = 1000;
 
+/// Store a streamed body as hashes, one per line. `start` is what was already read
+/// of it. Only the current partial line and one batch are held in memory.
+pub(crate) async fn copy_hashes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    start: Vec<u8>,
+    rest: &mut axum::body::BodyDataStream,
+) -> Result<(), AppError> {
+    let mut total = start.len();
+    let mut pending = start;
+    let mut batch: Vec<String> = Vec::with_capacity(HASH_INSERT_BATCH);
+    loop {
+        let mut line_start = 0;
+        for i in 0..pending.len() {
+            if pending[i] == b'\n' {
+                let line = String::from_utf8_lossy(&pending[line_start..i]);
+                let line = line.trim();
+                if !line.is_empty() {
+                    batch.push(line.to_string());
+                }
+                line_start = i + 1;
+            }
+        }
+        pending.drain(..line_start); // keep only the trailing partial line
+        while batch.len() >= HASH_INSERT_BATCH {
+            let mut chunk_rows: Vec<String> = batch.drain(..HASH_INSERT_BATCH).collect();
+            insert_hash_batch(tx, id, &mut chunk_rows).await?;
+        }
+        let Some(chunk) = rest.next().await else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| AppError::BadRequest(e.to_string()))?;
+        total += chunk.len();
+        if total > MAX_HASH_UPLOAD {
+            return Err(AppError::BadRequest(
+                "hash upload exceeds 8 GiB limit".into(),
+            ));
+        }
+        pending.extend_from_slice(&chunk);
+    }
+    // Final line without a trailing newline.
+    let tail = String::from_utf8_lossy(&pending);
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        batch.push(tail.to_string());
+    }
+    insert_hash_batch(tx, id, &mut batch).await?;
+    Ok(())
+}
+
 async fn insert_hash_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
@@ -2427,47 +2485,10 @@ async fn import_hashes(
             .await?;
     let hash_type = hash_type.ok_or_else(|| AppError::NotFound("hashlist not found".into()))?;
 
-    // Stream the body, splitting on newlines and inserting in batched
-    // transactions. `pending` holds only the current partial line between chunks.
     let mut tx = state.db.begin().await?;
-    let mut stream = body.into_data_stream();
-    let mut pending: Vec<u8> = Vec::new();
-    let mut batch: Vec<String> = Vec::with_capacity(HASH_INSERT_BATCH);
-    let mut total: usize = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| AppError::BadRequest(e.to_string()))?;
-        total += chunk.len();
-        if total > MAX_HASH_UPLOAD {
-            return Err(AppError::BadRequest(
-                "hash upload exceeds 8 GiB limit".into(),
-            ));
-        }
-        pending.extend_from_slice(&chunk);
-        let mut line_start = 0;
-        for i in 0..pending.len() {
-            if pending[i] == b'\n' {
-                let line = String::from_utf8_lossy(&pending[line_start..i]);
-                let line = line.trim();
-                if !line.is_empty() {
-                    batch.push(line.to_string());
-                }
-                line_start = i + 1;
-            }
-        }
-        pending.drain(..line_start); // keep only the trailing partial line
-        while batch.len() >= HASH_INSERT_BATCH {
-            let mut chunk_rows: Vec<String> = batch.drain(..HASH_INSERT_BATCH).collect();
-            insert_hash_batch(&mut tx, id, &mut chunk_rows).await?;
-        }
-    }
-    // Final line without a trailing newline.
-    let tail = String::from_utf8_lossy(&pending);
-    let tail = tail.trim();
-    if !tail.is_empty() {
-        batch.push(tail.to_string());
-    }
-    insert_hash_batch(&mut tx, id, &mut batch).await?;
+    copy_hashes(&mut tx, id, Vec::new(), &mut body.into_data_stream()).await?;
     tx.commit().await?;
+    crate::found::reuse_known(&state, id).await?;
     let (total, cracked): (i64, i64) =
         sqlx::query_as("SELECT count(*), count(plain) FROM hashes WHERE hashlist_id = $1")
             .bind(id)
@@ -2676,10 +2697,25 @@ async fn upload_file(
             return Err(AppError::BadRequest("missing file field".into()));
         }
     };
-    // Enforce the total-storage quota (0 = unlimited): if adding this file would
-    // push the stored corpus past the cap, drop the just-written file and reject.
-    // Checked after streaming because multipart doesn't give the size up front;
-    // the bytes are already on disk, so remove them before returning.
+    let sha256 = hex::encode(hasher.finalize());
+    let view = keep_file(&state, auth.id, id, &path, name, kind, size_bytes, sha256).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Register a file that has been written to `path`, or remove it if the storage
+/// quota (0 = unlimited) has no room. Checked after streaming because the size isn't
+/// known up front.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn keep_file(
+    state: &AppState,
+    user: Uuid,
+    id: Uuid,
+    path: &std::path::Path,
+    name: String,
+    kind: String,
+    size_bytes: i64,
+    sha256: String,
+) -> Result<FileView, AppError> {
     let quota = state.cfg.hashcat.files_quota_bytes as i64;
     if quota > 0 {
         let used: i64 =
@@ -2687,7 +2723,7 @@ async fn upload_file(
                 .fetch_one(&state.db)
                 .await?;
         if used + size_bytes > quota {
-            let _ = tokio::fs::remove_file(&path).await;
+            let _ = tokio::fs::remove_file(path).await;
             return Err(AppError::InsufficientStorage(format!(
                 "storage quota exceeded: {} in use + {} would exceed the {} limit",
                 human_bytes(used),
@@ -2696,7 +2732,6 @@ async fn upload_file(
             )));
         }
     }
-    let sha256 = hex::encode(hasher.finalize());
     sqlx::query(
         "INSERT INTO files (id, name, kind, path, size_bytes, sha256, uploaded_by) \
          VALUES ($1, $2, $3::file_kind, $4, $5, $6, $7)",
@@ -2707,19 +2742,16 @@ async fn upload_file(
     .bind(path.display().to_string())
     .bind(size_bytes)
     .bind(&sha256)
-    .bind(auth.id)
+    .bind(user)
     .execute(&state.db)
     .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(FileView {
-            id,
-            name,
-            kind,
-            size_bytes,
-            sha256,
-        }),
-    ))
+    Ok(FileView {
+        id,
+        name,
+        kind,
+        size_bytes,
+        sha256,
+    })
 }
 
 #[utoipa::path(

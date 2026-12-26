@@ -67,6 +67,10 @@ pub struct AgentInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub task_id: Uuid,
+    /// The job this chunk belongs to. On its first chunk of a job, the agent also
+    /// reports hashes it had cracked before, which hashcat itself skips silently.
+    #[serde(default)]
+    pub job_id: Option<Uuid>,
     pub hash_type: i32,
     pub attack_mode: i16,
     /// Raw `hash` or `hash:salt` lines.

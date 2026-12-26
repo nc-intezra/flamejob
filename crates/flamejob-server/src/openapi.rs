@@ -104,6 +104,8 @@ impl Modify for SecurityAddon {
         crate::routes::device_history,
         crate::integrations::job_status,
         crate::integrations::results_feed,
+        crate::intake::hashes,
+        crate::intake::files,
         crate::agent::list_agents,
         crate::agent::create_claim,
         crate::agent::enroll,

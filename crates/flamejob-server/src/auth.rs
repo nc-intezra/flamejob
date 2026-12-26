@@ -61,6 +61,7 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
 /// The caller of an ordinary route: signed in, or using a `full` API key. Limited
 /// keys are refused here, so a route is closed to them unless it asks for
 /// [`Access`] instead.
+#[derive(Clone)]
 pub struct AuthUser {
     pub id: Uuid,
     pub username: String,
@@ -126,6 +127,7 @@ pub fn scope_name(scope: KeyScope) -> &'static str {
         KeyScope::Full => "full",
         KeyScope::Status => "status",
         KeyScope::Results => "results",
+        KeyScope::Submit => "submit",
     }
 }
 
@@ -135,6 +137,7 @@ pub fn parse_scope(s: &str) -> Option<KeyScope> {
         "full" => Some(KeyScope::Full),
         "status" => Some(KeyScope::Status),
         "results" => Some(KeyScope::Results),
+        "submit" => Some(KeyScope::Submit),
         _ => None,
     }
 }
@@ -143,6 +146,7 @@ fn wrong_scope(scope: KeyScope) -> AppError {
     AppError::Forbidden(match scope {
         KeyScope::Status => "this API key only reads job status (GET /status/jobs)".into(),
         KeyScope::Results => "this API key only reads found passwords (GET /results/feed)".into(),
+        KeyScope::Submit => "this API key only sends in hashes and files (POST /intake/...)".into(),
         KeyScope::Full => "not allowed with this API key".into(),
     })
 }

@@ -948,6 +948,8 @@ pub enum KeyScope {
     Status,
     /// `GET /results/feed` and nothing else.
     Results,
+    /// `POST /intake/hashes` and `POST /intake/files`, and nothing else.
+    Submit,
 }
 
 /// Request to mint a new API key.
@@ -961,9 +963,11 @@ pub struct ApiKeyCreate {
     pub expires_in_days: Option<i64>,
     #[serde(default)]
     pub scope: KeyScope,
-    /// Let a `status` or `results` key see hashlists marked sensitive. Default: no.
+    /// Whether a limited key sees hashlists marked sensitive. Left out: yes for
+    /// `results` (a pipeline needs every password), no for `status` (an assistant may
+    /// use an outside AI model). Has no meaning for the other scopes.
     #[serde(default)]
-    pub include_sensitive: bool,
+    pub include_sensitive: Option<bool>,
 }
 
 /// A key as listed to its owner — never includes the secret.
@@ -1048,6 +1052,32 @@ pub struct FoundPassword {
     pub password: Option<String>,
     pub encoding: PasswordEncoding,
     pub found_at: DateTime<Utc>,
+}
+
+/// What `POST /intake/hashes` did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IntakeResult {
+    /// The new hashlist. The same id is on its passwords in `GET /results/feed`.
+    pub hashlist_id: Uuid,
+    pub hashlist_name: String,
+    pub hash_type: i32,
+    /// Hashes stored.
+    pub total: i32,
+    /// Of those, passwords flamejob already knew.
+    pub found: i32,
+    /// The job that was started, when the request had a `command`.
+    pub job_id: Option<Uuid>,
+    /// True when this Idempotency-Key was seen before: this is what the first request
+    /// made, and nothing was added.
+    pub repeated: bool,
+}
+
+/// What `POST /intake/files` did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IntakeFile {
+    pub file: FileView,
+    /// True when the same file, by name and content, was already here.
+    pub repeated: bool,
 }
 
 /// A page of `GET /results/feed`.

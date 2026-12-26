@@ -6,14 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Migrations 0019 and 0020.** The agents do not need upgrading for these.
+**Migrations 0019, 0020 and 0021.** Upgrade the agents as well, for the lost-results fix
+below; older agents keep working. 0021 builds an index over found hashes, which can take a
+few minutes on a very large database.
 
 ### Added
 - **Limited API keys.** A key can be made for one purpose, so an integration holds no
-  more than it needs: `scope: "status"` reads job status and `scope: "results"`
-  collects found passwords. Every other route refuses them. Both leave out hashlists
-  marked sensitive unless the key was made with `include_sensitive`. Existing keys are
-  unchanged (`full`).
+  more than it needs: `scope: "status"` reads job status, `scope: "results"` collects
+  found passwords and `scope: "submit"` sends in hashes and files. Every other route
+  refuses them. `include_sensitive` decides whether a key sees hashlists marked
+  sensitive: by default yes for `results`, no for `status`. Existing keys are unchanged
+  (`full`).
+- **`POST /intake/hashes` and `POST /intake/files`**, so a data pipeline such as Apache
+  NiFi can send work in: hashes and a job in one request, wordlists and rules in another.
+  With an `Idempotency-Key` a request can be repeated without a second hashlist or job.
 - **`GET /status/jobs`**, for a chat assistant or bot: state, progress, time left and
   counts, with a ready-made sentence. `owner=me`, `name=`, `unfinished=true`. Never
   returns passwords, hashes, commands or file names.
@@ -74,6 +80,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out of view.
 
 ### Fixed
+- **Found passwords that were never recorded.** hashcat often prints a hash differently
+  from the imported line, and flamejob dropped those without a word. Now matched: hashes
+  imported in upper case, NTLM lines in pwdump form, and Wi-Fi (22000) hashes on hashcat
+  before 8.0. A crack that still matches nothing is logged and counted in
+  `flamejob_unmatched_cracks_total`.
+- **Hashes cracked in an earlier job stayed "not found" in a new hashlist**, because
+  hashcat skips what is in the agent's potfile without reporting it. Passwords known from
+  other hashlists of the same type are now filled in when a hashlist is imported or a job
+  starts, and an agent reports the ones it already knows on its first chunk of a job.
+- Passwords that end in a space lost it.
 - Pausing, resuming or cancelling a job clears a pending **preempt → requeue**. Before,
   the scheduler could start a job again after someone paused it by hand.
 - **Saving the directory settings no longer deletes the stored CA bundle.** The

@@ -411,6 +411,9 @@ impl Scheduler {
         attack_mode: i16,
         config: serde_json::Value,
     ) -> anyhow::Result<()> {
+        if let Err(e) = crate::found::reuse_known(&self.state, hashlist_id).await {
+            tracing::warn!(%job_id, error = %e, "could not look up known passwords");
+        }
         let inputs = Arc::new(
             self.prepare_inputs(job_id, hashlist_id, attack_mode, config)
                 .await?,
@@ -1170,6 +1173,7 @@ impl Scheduler {
             pinned_agent_id,
             allowed_agents,
         };
+        self.runner.add_known(job_id, &task).await;
         let (tx, rx) = mpsc::channel(64);
         match self.runner.start(&task, tx).await {
             Ok(handle) => {
@@ -2019,33 +2023,15 @@ impl Scheduler {
             .bind(job_id)
             .fetch_one(&self.state.db)
             .await?;
-        for line in content.lines() {
-            let line = line.trim();
-            let Some((hash, plain)) = line.rsplit_once(':') else {
-                continue;
-            };
-            let ct = self.state.cipher.encrypt(plain.as_bytes());
-            let _ = sqlx::query(
-                "UPDATE hashes SET plain = $1, cracked_at = now() \
-                 WHERE hashlist_id = $2 AND hash = $3 AND plain IS NULL",
-            )
-            .bind(ct)
-            .bind(hashlist_id)
-            .bind(hash)
-            .execute(&self.state.db)
-            .await;
+        // Not trimmed: a password can end in a space.
+        let items: Vec<(&str, &str)> = content.lines().filter_map(|l| l.rsplit_once(':')).collect();
+        crate::found::record(&self.state, hashlist_id, &items).await;
+        for (hash, _) in items {
             self.state.publish(Event::HashCracked {
                 hashlist_id,
                 hash: hash.to_string(),
             });
         }
-        let _ = sqlx::query(
-            "UPDATE hashlists SET cracked = \
-             (SELECT count(*) FROM hashes WHERE hashlist_id = $1 AND plain IS NOT NULL) WHERE id = $1",
-        )
-        .bind(hashlist_id)
-        .execute(&self.state.db)
-        .await;
         Ok(())
     }
 

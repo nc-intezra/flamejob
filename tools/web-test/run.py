@@ -297,7 +297,8 @@ def limited_keys_do_one_thing(ui):
 
     page = ui(OPERATOR, "settings")
     keys = {}
-    for scope, choice in (("status", "Only read job status"), ("results", "Only collect found passwords")):
+    for scope, choice in (("status", "Only read job status"), ("results", "Only collect found passwords"),
+                          ("submit", "Only send in hashes and files")):
         page.get_by_label("What is it for?").fill(f"{scope}-{RUN}")
         page.get_by_text(choice).click()
         page.get_by_role("button", name="Create key").click()
@@ -307,21 +308,21 @@ def limited_keys_do_one_thing(ui):
     # Every documented route refuses them, except the one each is for.
     doc = call("GET", "/openapi.json")
     open_to_all = {"/auth/login", "/healthz", "/agent/enroll"}
-    own = {"status": "/status/jobs", "results": "/results/feed"}
+    own = {"status": ["/status/jobs"], "results": ["/results/feed"], "submit": ["/intake/hashes", "/intake/files"]}
     tried = 0
     for path, methods in doc["paths"].items():
         for method in methods:
             if method not in ("get", "post", "put", "patch", "delete") or path in open_to_all:
                 continue
             for scope, key in keys.items():
-                if path == own[scope]:
+                if path in own[scope]:
                     continue
                 url = path.replace("{name}", "x").replace("{", "").replace("}", "")
                 url = "/".join("00000000-0000-0000-0000-000000000000" if part in ("id", "agent_id") else part for part in url.split("/"))
-                code = status_of(method.upper(), url, key)
+                code = status_of(method.upper(), url + ("?name=x&kind=rule" if "/intake/" in path else ""), key)
                 assert code == 403, f"a {scope} key got {code} from {method.upper()} {path}"
                 tried += 1
-    assert tried > 80, tried
+    assert tried > 120, tried
     names = {j["name"] for j in call("GET", "/status/jobs?limit=100", token=keys["status"])}
     assert f"Pins {RUN}" in names and f"Tick {RUN}" not in names, "a sensitive hashlist's job must be left out"
     assert status_of("GET", "/status/jobs?include_sensitive=true", keys["status"]) == 403
@@ -347,6 +348,47 @@ def results_feed_returns_each_password_once(ui):
         assert any(x["password"] == XSS + RUN for x in seen)
     plain = call("GET", "/results/feed?limit=10000", token=t)["items"]
     assert not any(x["sensitive"] for x in plain)
+
+
+@check
+def pipeline_sends_in_and_collects(ui):
+    t = token(OPERATOR)
+    key = {s: call("POST", "/auth/api-keys", {"name": f"pipe-{s}-{RUN}", "scope": s}, t) for s in ("submit", "results")}
+    made = {k["name"]: k["include_sensitive"] for k in call("GET", "/auth/api-keys", token=t)}
+    assert made[f"pipe-results-{RUN}"] and not made[f"pipe-submit-{RUN}"], "a pipeline gets every password unless told not to"
+
+    def send(path, body, idem=None):
+        req = urllib.request.Request(A.url + "/api" + path, body.encode(), method="POST", headers={
+            "Authorization": "Bearer " + key["submit"]["key"], "Content-Type": "text/plain", **({"Idempotency-Key": idem} if idem else {})})
+        try:
+            with opener.open(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    words = [f"Pipe{RUN}", f"two words {RUN} "]
+    name = f"pipe-{RUN}.txt"
+    assert send(f"/intake/files?name={name}&kind=wordlist", "\n".join(words))[0] == 201
+    assert send(f"/intake/files?name={name}&kind=wordlist", "\n".join(words))[0] == 200
+    assert send(f"/intake/files?name={name}&kind=wordlist", "other")[0] == 409
+    assert send("/intake/hashes?name=x&hash_type=0&command=-a+0+missing.txt", md5("x"))[0] == 400
+    assert send("/intake/hashes?name=x&hash_type=0", " \n")[0] == 400
+    assert send("/intake/hashes?name=x", md5("x"))[0] == 400, "MD5 or NTLM is a guess"
+    # Upper case: hashcat reports lower case, and the line must still be found.
+    path = f"/intake/hashes?name=Pipe+{RUN}&sensitive=true&command=-m+0+-a+0+{name}"
+    body = "\n".join(md5(w).upper() for w in words)
+    first, again = send(path, body, f"k-{RUN}"), send(path, body, f"k-{RUN}")
+    assert (first[0], again[0]) == (201, 200) and again[1]["repeated"], (first, again)
+    assert all(first[1][k] == again[1][k] for k in ("hashlist_id", "job_id", "total")) and first[1]["total"] == 2
+    assert sum(h["name"] == f"Pipe {RUN}" for h in call("GET", "/hashlists", token=t)) == 1
+    if A.agents:
+        feed = f"/results/feed?hashlist_id={first[1]['hashlist_id']}"
+        for _ in range(60):
+            got = call("GET", feed, token=key["results"]["key"])["items"]
+            if len(got) == 2:
+                break
+            time.sleep(1)
+        assert {g["password"] for g in got} == set(words), got
 
 
 @check

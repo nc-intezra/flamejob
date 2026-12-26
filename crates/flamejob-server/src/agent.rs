@@ -443,8 +443,13 @@ impl RemoteRunner {
                 rules.push(id);
             }
         }
+        // The scheduler names a job's hash file `<job id>.hashes`.
+        let job_id = std::path::Path::new(&task.hash_file)
+            .file_stem()
+            .and_then(|s| Uuid::parse_str(s.to_str()?).ok());
         AgentTask {
             task_id: task.task_id,
+            job_id,
             hash_type: task.hash_type,
             attack_mode: task.attack_mode,
             hashes,
@@ -958,25 +963,11 @@ async fn import_cracked(
     let Some(hashlist_id) = hashlist_id else {
         return;
     };
-    for item in items {
-        let ct = state.cipher.encrypt(item.plain.as_bytes());
-        let _ = sqlx::query(
-            "UPDATE hashes SET plain = $1, cracked_at = now() \
-             WHERE hashlist_id = $2 AND hash = $3 AND plain IS NULL",
-        )
-        .bind(ct)
-        .bind(hashlist_id)
-        .bind(&item.hash)
-        .execute(&state.db)
-        .await;
-    }
-    let _ = sqlx::query(
-        "UPDATE hashlists SET cracked = \
-         (SELECT count(*) FROM hashes WHERE hashlist_id = $1 AND plain IS NOT NULL) WHERE id = $1",
-    )
-    .bind(hashlist_id)
-    .execute(&state.db)
-    .await;
+    let items: Vec<(&str, &str)> = items
+        .iter()
+        .map(|i| (i.hash.as_str(), i.plain.as_str()))
+        .collect();
+    crate::found::record(state, hashlist_id, &items).await;
 }
 
 fn to_device_view(agent_name: &str, m: AgentMetric) -> DeviceView {
@@ -1032,6 +1023,7 @@ mod tests {
         // No agents: a keyspace probe returns None rather than blocking.
         let task = AgentTask {
             task_id: Uuid::new_v4(),
+            job_id: None,
             hash_type: 0,
             attack_mode: 3,
             hashes: vec![],
@@ -1094,6 +1086,7 @@ mod tests {
         let (stx, _srx) = mpsc::channel(8);
         let task = AgentTask {
             task_id: Uuid::new_v4(),
+            job_id: None,
             hash_type: 0,
             attack_mode: 3,
             hashes: vec![],
@@ -1112,6 +1105,7 @@ mod tests {
     fn mk_task() -> AgentTask {
         AgentTask {
             task_id: Uuid::new_v4(),
+            job_id: None,
             hash_type: 0,
             attack_mode: 3,
             hashes: vec![],
